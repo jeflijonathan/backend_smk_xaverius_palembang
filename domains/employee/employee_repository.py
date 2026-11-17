@@ -3,7 +3,7 @@ from sqlalchemy import or_
 from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session
 from common.base.baseMysql import BaseMySQLService
-from domains.employee.employee_model import EmployeeModel, EmployeeDetailModel
+from domains.employee.employee_model import EmployeeModel, EmployeeDetailModel, AcademicTitleModel, EmployeeTitleModel
 from domains.users.user_model import UserModel
 from domains.auth.role_model import RoleModel
 
@@ -24,7 +24,8 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
 
         options = [
             joinedload(EmployeeModel.user).joinedload(UserModel.roles),
-            joinedload(EmployeeModel.detail)
+            joinedload(EmployeeModel.detail),
+            joinedload(EmployeeModel.titles),
         ]
 
         stmt = select(EmployeeModel)
@@ -87,11 +88,27 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
     def find_by_id(self, db: Session, id: str) -> Optional[EmployeeModel]:
         options = [
             joinedload(EmployeeModel.user).joinedload(UserModel.roles),
-            joinedload(EmployeeModel.detail)
+            joinedload(EmployeeModel.detail),
+            joinedload(EmployeeModel.titles),
         ]
         return self.find_one(db, {"id": id}, options)
 
-    def create_employee(self, db: Session, user_data: Dict[str, Any], profile_data: Dict[str, Any], detail_data: Optional[Dict[str, Any]] = None, role_ids: List[str] = None) -> EmployeeModel:
+    def get_academic_titles(self, db: Session, title_type: Optional[str] = None) -> List[AcademicTitleModel]:
+        query = db.query(AcademicTitleModel)
+        if title_type:
+            query = query.filter(AcademicTitleModel.type == title_type)
+        return query.order_by(AcademicTitleModel.type.asc(), AcademicTitleModel.order_index.asc(), AcademicTitleModel.name.asc()).all()
+
+    def create_employee(
+        self, 
+        db: Session, 
+        user_data: Dict[str, Any], 
+        profile_data: Dict[str, Any], 
+        detail_data: Optional[Dict[str, Any]] = None, 
+        role_ids: List[str] = None,
+        titles_depan: Optional[List[str]] = None,
+        titles_belakang: Optional[List[str]] = None
+    ) -> EmployeeModel:
         try:
             # Validasi duplikat sebelum insert
             existing_user = db.query(UserModel).filter(
@@ -136,11 +153,54 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
             db.add(new_employee)
             db.flush()
             
+            # Simpan Gelar Depan & Gelar Belakang
+            if titles_depan:
+                for idx, t_name in enumerate(titles_depan):
+                    t_clean = t_name.strip()
+                    if not t_clean:
+                        continue
+                    master_t = db.query(AcademicTitleModel).filter(
+                        AcademicTitleModel.name == t_clean, 
+                        AcademicTitleModel.type == "depan"
+                    ).first()
+                    t_record = EmployeeTitleModel(
+                        employee_id=new_employee.id,
+                        title_id=master_t.id if master_t else None,
+                        title_name=t_clean,
+                        title_type="depan",
+                        order_index=idx
+                    )
+                    db.add(t_record)
+
+            if titles_belakang:
+                for idx, t_name in enumerate(titles_belakang):
+                    t_clean = t_name.strip()
+                    if not t_clean:
+                        continue
+                    master_t = db.query(AcademicTitleModel).filter(
+                        AcademicTitleModel.name == t_clean, 
+                        AcademicTitleModel.type == "belakang"
+                    ).first()
+                    t_record = EmployeeTitleModel(
+                        employee_id=new_employee.id,
+                        title_id=master_t.id if master_t else None,
+                        title_name=t_clean,
+                        title_type="belakang",
+                        order_index=idx
+                    )
+                    db.add(t_record)
+
             if detail_data:
                 detail_data["employee_id"] = new_employee.id
                 new_detail = EmployeeDetailModel(**detail_data)
                 db.add(new_detail)
             
+            db.flush()
+            db.refresh(new_employee)
+            # Sinkronisasi UserModel.full_name dengan format gelar lengkap
+            new_user.full_name = new_employee.formatted_name
+            db.add(new_user)
+
             db.commit()
             db.refresh(new_employee)
             return new_employee
@@ -151,7 +211,17 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
             db.rollback()
             raise e
 
-    def update_employee(self, db: Session, employee_id: str, user_data: Dict[str, Any] = None, profile_data: Dict[str, Any] = None, detail_data: Optional[Dict[str, Any]] = None, role_ids: Optional[List[str]] = None) -> Optional[EmployeeModel]:
+    def update_employee(
+        self, 
+        db: Session, 
+        employee_id: str, 
+        user_data: Dict[str, Any] = None, 
+        profile_data: Dict[str, Any] = None, 
+        detail_data: Optional[Dict[str, Any]] = None, 
+        role_ids: Optional[List[str]] = None,
+        titles_depan: Optional[List[str]] = None,
+        titles_belakang: Optional[List[str]] = None
+    ) -> Optional[EmployeeModel]:
         try:
             employee = self.find_by_id(db, employee_id)
             if not employee:
@@ -201,13 +271,52 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                     setattr(employee, k, v)
                 db.add(employee)
 
-            # Sinkronisasi full_name pada UserModel jika nama depan / belakang berubah
-            if user:
-                first = profile_data.get("first_name", employee.first_name) if profile_data else employee.first_name
-                last = profile_data.get("last_name", employee.last_name) if profile_data else employee.last_name
-                user.full_name = f"{first} {last or ''}".strip()
-                db.add(user)
-            
+            # Update Gelar Depan jika diberikan
+            if titles_depan is not None:
+                db.query(EmployeeTitleModel).filter(
+                    EmployeeTitleModel.employee_id == employee_id,
+                    EmployeeTitleModel.title_type == "depan"
+                ).delete()
+                for idx, t_name in enumerate(titles_depan):
+                    t_clean = t_name.strip()
+                    if not t_clean:
+                        continue
+                    master_t = db.query(AcademicTitleModel).filter(
+                        AcademicTitleModel.name == t_clean, 
+                        AcademicTitleModel.type == "depan"
+                    ).first()
+                    t_record = EmployeeTitleModel(
+                        employee_id=employee_id,
+                        title_id=master_t.id if master_t else None,
+                        title_name=t_clean,
+                        title_type="depan",
+                        order_index=idx
+                    )
+                    db.add(t_record)
+
+            # Update Gelar Belakang jika diberikan
+            if titles_belakang is not None:
+                db.query(EmployeeTitleModel).filter(
+                    EmployeeTitleModel.employee_id == employee_id,
+                    EmployeeTitleModel.title_type == "belakang"
+                ).delete()
+                for idx, t_name in enumerate(titles_belakang):
+                    t_clean = t_name.strip()
+                    if not t_clean:
+                        continue
+                    master_t = db.query(AcademicTitleModel).filter(
+                        AcademicTitleModel.name == t_clean, 
+                        AcademicTitleModel.type == "belakang"
+                    ).first()
+                    t_record = EmployeeTitleModel(
+                        employee_id=employee_id,
+                        title_id=master_t.id if master_t else None,
+                        title_name=t_clean,
+                        title_type="belakang",
+                        order_index=idx
+                    )
+                    db.add(t_record)
+
             # Update roles jika diberikan
             if role_ids is not None and user:
                 roles = db.query(RoleModel).filter(RoleModel.id.in_(role_ids)).all()
@@ -225,7 +334,15 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                     new_detail = EmployeeDetailModel(**detail_data)
                     db.add(new_detail)
                     employee.detail = new_detail
-                
+
+            db.flush()
+            db.refresh(employee)
+
+            # Sinkronisasi full_name pada UserModel dengan formatted_name lengkap
+            if user:
+                user.full_name = employee.formatted_name
+                db.add(user)
+
             db.commit()
             db.expire_all()
             return self.find_by_id(db, employee_id)

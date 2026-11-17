@@ -1,5 +1,6 @@
 import uuid
-from sqlalchemy import Column, String, ForeignKey, Text
+from typing import Optional
+from sqlalchemy import Column, String, ForeignKey, Text, Integer
 from sqlalchemy.orm import relationship
 from config.database.db import Base
 from common.consts.timestamps import Timestamps
@@ -21,6 +22,35 @@ class AnnouncementUserLogModel(Base, Timestamps):
     announcement = relationship("AnnouncementModel", back_populates="user_logs")
     user = relationship("UserModel")
 
+    @property
+    def user_name(self) -> Optional[str]:
+        if self.user:
+            return self.user.full_name or self.user.username
+        return None
+
+    @property
+    def identifier(self) -> Optional[str]:
+        if self.user:
+            emp = getattr(self.user, "employee_profile", None)
+            if emp and emp.niy:
+                return emp.niy
+            std = getattr(self.user, "student_profile", None)
+            if std and std.nis:
+                return std.nis
+            return self.user.username
+        return None
+
+    @property
+    def profile_url(self) -> Optional[str]:
+        if self.user:
+            emp = getattr(self.user, "employee_profile", None)
+            if emp and emp.profile_url:
+                return emp.profile_url
+            std = getattr(self.user, "student_profile", None)
+            if std and std.profile_url:
+                return std.profile_url
+        return None
+
 
 class AnnouncementModel(Base, Timestamps):
     __tablename__ = "announcement"
@@ -28,6 +58,7 @@ class AnnouncementModel(Base, Timestamps):
     id_announcement = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
-    url_drive = Column(String(255), nullable=True)
+    url_drive = Column(Text, nullable=True)
+    status = Column(Integer, default=0, nullable=False)  # 0=Draft, 1=Published, 2=Archived
 
     user_logs = relationship("AnnouncementUserLogModel", back_populates="announcement", cascade="all, delete-orphan")

@@ -1,3 +1,4 @@
+from typing import Optional
 from fastapi import Depends, status
 from sqlalchemy.orm import Session
 from config.database.db import get_db
@@ -17,9 +18,12 @@ class EffectiveWeekController(
     @classmethod
     def register_routes(cls):
         @cls.router.get("/", status_code=status.HTTP_200_OK)
-        def get_all(db: Session = Depends(get_db)):
+        def get_all(
+            id_school_information: Optional[str] = None,
+            db: Session = Depends(get_db),
+        ):
             try:
-                records = cls._service.get_all(db)
+                records = cls._service.get_all(db, id_school_information=id_school_information)
                 return cls.handle_success(
                     data=records, message="Effective weeks retrieved successfully"
                 )

@@ -26,6 +26,9 @@ class EmployeeService:
     def count_all(self, db: Session, search: Optional[str] = None) -> int:
         return self.repo.count_all(db, search=search)
 
+    def get_academic_titles(self, db: Session, title_type: Optional[str] = None):
+        return self.repo.get_academic_titles(db, title_type=title_type)
+
     def _process_profile_image(self, db: Session, file_id: str):
         file_record = db.query(UploadFileModel).filter(UploadFileModel.id == file_id).first()
         if not file_record:
@@ -66,7 +69,15 @@ class EmployeeService:
         user_data = data.user.model_dump()
         detail_data = data.detail.model_dump(exclude_unset=True) if data.detail else None
         role_ids = data.role_ids or []
-        return self.repo.create_employee(db, user_data, data.profile.model_dump(), detail_data, role_ids)
+        return self.repo.create_employee(
+            db=db, 
+            user_data=user_data, 
+            profile_data=data.profile.model_dump(), 
+            detail_data=detail_data, 
+            role_ids=role_ids,
+            titles_depan=data.titles_depan,
+            titles_belakang=data.titles_belakang
+        )
 
     def update_employee(self, db: Session, id: str, data: EmployeeUpdate):
         old_employee = self.repo.find_by_id(db, id)
@@ -79,7 +90,10 @@ class EmployeeService:
             if old_profile_url_id:
                 self._delete_profile_image(db, old_profile_url_id)
 
-        update_dict = data.model_dump(exclude={'detail', 'username', 'password', 'role_ids'}, exclude_unset=True)
+        update_dict = data.model_dump(
+            exclude={'detail', 'username', 'password', 'role_ids', 'titles_depan', 'titles_belakang'}, 
+            exclude_unset=True
+        )
         user_data = {}
         if data.username is not None and data.username.strip():
             user_data["username"] = data.username.strip()
@@ -88,7 +102,16 @@ class EmployeeService:
         
         detail_data = data.detail.model_dump(exclude_unset=True) if data.detail else None
         role_ids = data.role_ids
-        return self.repo.update_employee(db, id, user_data or None, update_dict or None, detail_data, role_ids)
+        return self.repo.update_employee(
+            db=db, 
+            employee_id=id, 
+            user_data=user_data or None, 
+            profile_data=update_dict or None, 
+            detail_data=detail_data, 
+            role_ids=role_ids,
+            titles_depan=data.titles_depan,
+            titles_belakang=data.titles_belakang
+        )
 
     def delete_employee(self, db: Session, id: str):
         return self.repo.delete_employee(db, id)

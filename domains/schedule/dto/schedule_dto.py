@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, Any, List
 from datetime import datetime
 
 
@@ -86,3 +86,42 @@ class ScheduleResponse(ScheduleBase):
 
     class Config:
         from_attributes = True
+
+
+# TeacherScheduleRequest DTOs
+class TeacherScheduleRequestBase(BaseModel):
+    id_school_information: Optional[str] = None
+    teacher_code: int
+    teacher_name: str
+    subject_name: str
+    preferred_slots: Any
+    status: Optional[str] = "VALID"
+    status_text: Optional[str] = "Tersedia & Bebas Bentrok"
+    conflict_reason: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class TeacherScheduleRequestCreate(TeacherScheduleRequestBase):
+    pass
+
+
+class TeacherScheduleRequestUpdate(BaseModel):
+    id_school_information: Optional[str] = None
+    teacher_code: Optional[int] = None
+    teacher_name: Optional[str] = None
+    subject_name: Optional[str] = None
+    preferred_slots: Optional[Any] = None
+    status: Optional[str] = None
+    status_text: Optional[str] = None
+    conflict_reason: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class TeacherScheduleRequestResponse(TeacherScheduleRequestBase):
+    id_schedule_request: str
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+

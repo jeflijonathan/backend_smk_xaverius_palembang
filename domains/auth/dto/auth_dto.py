@@ -71,6 +71,7 @@ class ProfileResponseDTO(BaseModel):
     user_type: str  # "employee" | "student"
     identifier: str  # NIY for employee, NIS for student
     nisn: Optional[str] = None
+    nik: Optional[str] = None
     email: Optional[str] = None
     profile_url: Optional[str] = None
     status: bool = True
@@ -79,6 +80,9 @@ class ProfileResponseDTO(BaseModel):
 
 
 class ProfileUpdateRequest(BaseModel):
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    nik: Optional[str] = None
     email: Optional[str] = None
     password: Optional[str] = None
     profile_url: Optional[str] = None

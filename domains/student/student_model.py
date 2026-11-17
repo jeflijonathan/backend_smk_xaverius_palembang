@@ -21,6 +21,7 @@ class StudentModel(Base, Timestamps):
         "users.id", ondelete="CASCADE"), unique=True, nullable=False)
     nis = Column(String(100), unique=True, nullable=False, index=True)
     nisn = Column(String(100), unique=True, nullable=False, index=True)
+    nik = Column(String(50), nullable=True, index=True)
     first_name = Column(String(50), nullable=False)
     last_name = Column(String(50), nullable=False)
     email = Column(String(255), unique=True, nullable=True, index=True)

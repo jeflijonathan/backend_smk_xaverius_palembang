@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, ForeignKey, Text, Boolean, Date
+from sqlalchemy import Column, String, ForeignKey, Text, Boolean, Date, Integer
 from sqlalchemy.orm import relationship
 from config.database.db import Base
 from common.consts.timestamps import Timestamps
@@ -7,6 +7,29 @@ from common.consts.timestamps import Timestamps
 
 def generate_uuid():
     return str(uuid.uuid4())
+
+
+class AcademicTitleModel(Base, Timestamps):
+    __tablename__ = "academic_titles"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    name = Column(String(100), unique=True, nullable=False)
+    type = Column(String(20), nullable=False)  # 'depan' | 'belakang'
+    description = Column(String(255), nullable=True)
+    order_index = Column(Integer, default=0, nullable=False)
+
+
+class EmployeeTitleModel(Base, Timestamps):
+    __tablename__ = "employee_titles"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    employee_id = Column(String(36), ForeignKey("employees.id", ondelete="CASCADE"), nullable=False)
+    title_id = Column(String(36), ForeignKey("academic_titles.id", ondelete="SET NULL"), nullable=True)
+    title_name = Column(String(100), nullable=False)
+    title_type = Column(String(20), nullable=False)  # 'depan' | 'belakang'
+    order_index = Column(Integer, default=0, nullable=False)
+
+    employee = relationship("EmployeeModel", back_populates="titles")
 
 
 class EmployeeDetailModel(Base, Timestamps):
@@ -47,6 +70,24 @@ class EmployeeModel(Base, Timestamps):
         uselist=False, 
         cascade="all, delete-orphan"
     )
+
+    titles = relationship(
+        "EmployeeTitleModel",
+        back_populates="employee",
+        cascade="all, delete-orphan",
+        order_by="EmployeeTitleModel.order_index"
+    )
+
+    @property
+    def formatted_name(self) -> str:
+        depan = [t.title_name for t in self.titles if t.title_type == "depan"]
+        belakang = [t.title_name for t in self.titles if t.title_type == "belakang"]
+        full_base = f"{self.first_name} {self.last_name or ''}".strip()
+
+        depan_str = f"{' '.join(depan)} " if depan else ""
+        belakang_str = f", {', '.join(belakang)}" if belakang else ""
+
+        return f"{depan_str}{full_base}{belakang_str}"
 
     headmaster_schools = relationship(
         "SchoolInformationModel",

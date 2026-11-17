@@ -10,6 +10,8 @@ from domains.schedule.dto.schedule_dto import (
     ScheduleTimeUpdate,
     ScheduleCreate,
     ScheduleUpdate,
+    TeacherScheduleRequestCreate,
+    TeacherScheduleRequestUpdate,
 )
 
 _service = ScheduleService()
@@ -192,6 +194,36 @@ class ScheduleController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
+        @cls.router.get("/relational/{id_school_information}", status_code=status.HTTP_200_OK)
+        def get_relational(id_school_information: str, db: Session = Depends(get_db)):
+            try:
+                data = _service.get_relational_schedules(db, id_school_information)
+                return cls.handle_success(
+                    data=data, message="Relational schedules retrieved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/sync-relational/{id_school_information}", status_code=status.HTTP_200_OK)
+        def sync_relational(
+            id_school_information: str,
+            data: MatrixScheduleSaveRequest,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.sync_relational_schedules(
+                    db,
+                    id_school_information=id_school_information,
+                    matrix_data=data.matrix_data,
+                    teachers_data=data.teachers_data,
+                    classes_data=data.classes_data,
+                )
+                return cls.handle_success(
+                    data=res, message="Jadwal berhasil disinkronkan ke database relasional"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
         @cls.router.get("/{id_schendule}", status_code=status.HTTP_200_OK)
         def get_by_id(id_schendule: str, db: Session = Depends(get_db)):
             try:
@@ -339,7 +371,188 @@ class JenisJamController(
                 cls.handle_error(detail=str(error))
 
 
+from pydantic import BaseModel
+from typing import Dict, Any, Optional
+
+class RosterScheduleSaveRequest(BaseModel):
+    schedules: Dict[str, Any]
+    is_synced: Optional[bool] = True
+
+
+class RosterScheduleController(
+    BaseController, prefix="/roster-schedules", tags=["Roster Schedules"]
+):
+    @classmethod
+    def register_routes(cls):
+        @cls.router.get("/{id_school_information}", status_code=status.HTTP_200_OK)
+        def get_by_school_information(id_school_information: str, db: Session = Depends(get_db)):
+            try:
+                record = _service.get_roster_by_school_info(db, id_school_information)
+                if not record:
+                    return cls.handle_success(
+                        data={"id_school_information": id_school_information, "schedules": None, "is_synced": True},
+                        message="Roster schedule belum dibuat untuk periode ini",
+                    )
+                return cls.handle_success(
+                    data=record, message="Roster schedule retrieved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/{id_school_information}", status_code=status.HTTP_200_OK)
+        def save_by_school_information(
+            id_school_information: str,
+            data: RosterScheduleSaveRequest,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                record = _service.save_roster_by_school_info(
+                    db, id_school_information, data.schedules, data.is_synced
+                )
+                return cls.handle_success(
+                    data=record, message="Roster schedule saved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+
+class MatrixScheduleSaveRequest(BaseModel):
+    matrix_data: Any
+    teachers_data: Optional[Any] = None
+    guru_piket_data: Optional[Any] = None
+    classes_data: Optional[Any] = None
+    is_synced: Optional[bool] = True
+
+
+class MatrixScheduleController(
+    BaseController, prefix="/matrix-schedules", tags=["Matrix Schedules"]
+):
+    @classmethod
+    def register_routes(cls):
+        @cls.router.get("/{id_school_information}", status_code=status.HTTP_200_OK)
+        def get_by_school_information(id_school_information: str, db: Session = Depends(get_db)):
+            try:
+                record = _service.get_matrix_by_school_info(db, id_school_information)
+                if not record:
+                    return cls.handle_success(
+                        data={
+                            "id_school_information": id_school_information,
+                            "matrix_data": None,
+                            "teachers_data": None,
+                            "guru_piket_data": None,
+                            "classes_data": None,
+                            "is_synced": True,
+                        },
+                        message="Matrix schedule belum disimpan untuk periode ini",
+                    )
+                return cls.handle_success(
+                    data=record, message="Matrix schedule retrieved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/{id_school_information}", status_code=status.HTTP_200_OK)
+        def save_by_school_information(
+            id_school_information: str,
+            data: MatrixScheduleSaveRequest,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                record = _service.save_matrix_by_school_info(
+                    db,
+                    id_school_information,
+                    matrix_data=data.matrix_data,
+                    teachers_data=data.teachers_data,
+                    guru_piket_data=data.guru_piket_data,
+                    classes_data=data.classes_data,
+                    is_synced=data.is_synced if data.is_synced is not None else True,
+                )
+                return cls.handle_success(
+                    data=record, message="Matrix schedule saved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+
+class TeacherScheduleRequestController(
+    BaseController, prefix="/schedule-requests", tags=["Schedule Requests"]
+):
+    @classmethod
+    def register_routes(cls):
+        @cls.router.get("/", status_code=status.HTTP_200_OK)
+        def get_all(
+            id_school_information: Optional[str] = None,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                records = _service.get_all_schedule_requests(db, id_school_information)
+                return cls.handle_success(
+                    data=records, message="Schedule requests retrieved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/", status_code=status.HTTP_201_CREATED)
+        def create(
+            data: TeacherScheduleRequestCreate,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                record = _service.create_schedule_request(db, data)
+                return cls.handle_success(
+                    data=record,
+                    message="Request jadwal pengajar berhasil dibuat",
+                    status_code=status.HTTP_201_CREATED,
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.patch("/{id_schedule_request}", status_code=status.HTTP_200_OK)
+        @cls.router.put("/{id_schedule_request}", status_code=status.HTTP_200_OK)
+        def update(
+            id_schedule_request: str,
+            data: TeacherScheduleRequestUpdate,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                record = _service.update_schedule_request(db, id_schedule_request, data)
+                if not record:
+                    cls.handle_error(
+                        detail=f"Request jadwal dengan id {id_schedule_request} tidak ditemukan",
+                        status_code=status.HTTP_404_NOT_FOUND,
+                    )
+                return cls.handle_success(
+                    data=record, message="Request jadwal pengajar berhasil diperbarui"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.delete("/{id_schedule_request}", status_code=status.HTTP_200_OK)
+        def delete(
+            id_schedule_request: str,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                success = _service.delete_schedule_request(db, id_schedule_request)
+                if not success:
+                    cls.handle_error(
+                        detail=f"Request jadwal dengan id {id_schedule_request} tidak ditemukan",
+                        status_code=status.HTTP_404_NOT_FOUND,
+                    )
+                return cls.handle_success(
+                    data={"id_schedule_request": id_schedule_request},
+                    message="Request jadwal pengajar berhasil dihapus",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+
 CategoryScheduleTimeController.register_routes()
 ScheduleTimeController.register_routes()
 ScheduleController.register_routes()
 JenisJamController.register_routes()
+RosterScheduleController.register_routes()
+MatrixScheduleController.register_routes()
+TeacherScheduleRequestController.register_routes()
+
+

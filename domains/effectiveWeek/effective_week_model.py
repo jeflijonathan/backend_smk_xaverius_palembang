@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Integer, ForeignKey
+from sqlalchemy import Column, String, Integer, Text, ForeignKey
 from sqlalchemy.orm import relationship, synonym
 from config.database.db import Base
 from common.consts.timestamps import Timestamps
@@ -22,9 +22,27 @@ class EffectiveWeekModel(Base, Timestamps):
         ForeignKey("school_subjects.id_subject", ondelete="CASCADE"),
         nullable=False,
     )
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=True,
+    )
+    id_major = Column(
+        String(36),
+        ForeignKey("majors.id_major", ondelete="SET NULL"),
+        nullable=True,
+    )
+    id_majors = Column(Text, nullable=True)
     Alokasi_Intrakurikuler = Column(Integer, default=0, nullable=False)
     Alokasi_Kokurikuler = Column(Integer, default=0, nullable=False)
 
     subject = relationship(
         "SchoolSubjectModel", back_populates="effective_weeks"
+    )
+    major = relationship(
+        "MajorModel", foreign_keys=[id_major]
+    )
+    school_information = relationship(
+        "SchoolInformationModel",
+        foreign_keys=[id_school_information],
     )

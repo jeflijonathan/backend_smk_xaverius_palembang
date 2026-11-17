@@ -396,6 +396,7 @@ class AuthService:
                 user_type="student",
                 identifier=std.nis,
                 nisn=std.nisn,
+                nik=std.nik,
                 email=std.email,
                 profile_url=std.profile_url,
                 status=std.status,
@@ -492,6 +493,17 @@ class AuthService:
         # 3. Update Student Profile
         elif user.student_profile:
             std = user.student_profile
+            if data.nik is not None:
+                std.nik = data.nik.strip() if data.nik.strip() else None
+
+            if data.first_name is not None and data.first_name.strip():
+                std.first_name = data.first_name.strip()
+            if data.last_name is not None:
+                std.last_name = data.last_name.strip()
+
+            if data.first_name or data.last_name:
+                user.full_name = f"{std.first_name} {std.last_name or ''}".strip()
+
             if data.email is not None and data.email.strip():
                 new_email = data.email.strip()
                 existing_email = db.query(StudentModel).filter(

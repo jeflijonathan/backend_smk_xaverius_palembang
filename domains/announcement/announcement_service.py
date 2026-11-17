@@ -23,15 +23,33 @@ class AnnouncementService:
         record_data = data.model_dump(exclude={"id_user"})
         record = self.repository.create(db, record_data)
         
-        # Log the creation action
+        # Log the creation action safely
         if data.id_user:
-            log_entry = AnnouncementUserLogModel(
-                id_announcement=record.id_announcement,
-                id_user=data.id_user,
-                action="created"
+            try:
+                from domains.users.user_model import UserModel
+                user = db.query(UserModel).filter(UserModel.id == data.id_user).first()
+                if user:
+                    log_entry = AnnouncementUserLogModel(
+                        id_announcement=record.id_announcement,
+                        id_user=data.id_user,
+                        action="created"
+                    )
+                    db.add(log_entry)
+                    db.commit()
+            except Exception:
+                db.rollback()
+
+        # Trigger safe email broadcast notification to students & employees
+        try:
+            from common.utils.email_service import EmailService
+            EmailService.send_announcement_broadcast(
+                db=db,
+                title=record.title,
+                description=record.description,
+                url_drive=record.url_drive
             )
-            db.add(log_entry)
-            db.commit()
+        except Exception as email_err:
+            print(f"[Email Notification Error]: {email_err}")
             
         return record
 
@@ -43,17 +61,32 @@ class AnnouncementService:
         update_data = data.model_dump(exclude_unset=True)
         id_user = update_data.pop("id_user", None)
         
+        # Check if there are actual changes before updating
+        has_changes = any(
+            getattr(record, k, None) != v 
+            for k, v in update_data.items()
+        )
+        
+        if not has_changes:
+            return record
+        
         updated_record = self.repository.update(db, {"id_announcement": id_announcement}, update_data)
         
-        # Log the update action
+        # Log the update action only when actual changes occurred
         if id_user:
-            log_entry = AnnouncementUserLogModel(
-                id_announcement=id_announcement,
-                id_user=id_user,
-                action="updated"
-            )
-            db.add(log_entry)
-            db.commit()
+            try:
+                from domains.users.user_model import UserModel
+                user = db.query(UserModel).filter(UserModel.id == id_user).first()
+                if user:
+                    log_entry = AnnouncementUserLogModel(
+                        id_announcement=id_announcement,
+                        id_user=id_user,
+                        action="updated"
+                    )
+                    db.add(log_entry)
+                    db.commit()
+            except Exception:
+                db.rollback()
             
         return updated_record
 

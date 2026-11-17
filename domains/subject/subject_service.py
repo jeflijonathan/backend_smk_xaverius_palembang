@@ -7,10 +7,10 @@ from domains.subject.dto.subject_dto import SchoolSubjectCreate, SchoolSubjectUp
 def calculate_fase(kelas: Optional[str]) -> Optional[str]:
     if not kelas:
         return None
-    k = str(kelas).strip()
-    if k == "10":
+    k = str(kelas).strip().upper()
+    if k in ("10", "X") or "10" in k or "X" in k:
         return "E"
-    elif k in ("11", "12"):
+    elif k in ("11", "12", "XI", "XII") or "11" in k or "12" in k or "XI" in k or "XII" in k:
         return "F"
     return None
 

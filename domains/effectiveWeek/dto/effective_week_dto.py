@@ -1,10 +1,13 @@
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List, Union, Any
 from datetime import datetime
 
 
 class EffectiveWeekBase(BaseModel):
     id_subject: str
+    id_school_information: Optional[str] = None
+    id_major: Optional[str] = None
+    id_majors: Optional[Union[List[str], str]] = None
     Alokasi_Intrakurikuler: Optional[int] = 0
     Alokasi_Kokurikuler: Optional[int] = 0
 
@@ -15,6 +18,9 @@ class EffectiveWeekCreate(EffectiveWeekBase):
 
 class EffectiveWeekUpdate(BaseModel):
     id_subject: Optional[str] = None
+    id_school_information: Optional[str] = None
+    id_major: Optional[str] = None
+    id_majors: Optional[Union[List[str], str]] = None
     Alokasi_Intrakurikuler: Optional[int] = None
     Alokasi_Kokurikuler: Optional[int] = None
 

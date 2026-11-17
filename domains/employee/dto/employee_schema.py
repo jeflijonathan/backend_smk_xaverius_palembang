@@ -59,11 +59,32 @@ class EmployeeDetailBase(BaseModel):
     class Config:
         from_attributes = True
 
+class TitleResponse(BaseModel):
+    id: str
+    title_name: str
+    title_type: str  # 'depan' | 'belakang'
+    order_index: int = 0
+
+    class Config:
+        from_attributes = True
+
+class AcademicTitleResponse(BaseModel):
+    id: str
+    name: str
+    type: str  # 'depan' | 'belakang'
+    description: Optional[str] = None
+    order_index: int = 0
+
+    class Config:
+        from_attributes = True
+
 class EmployeeCreate(BaseModel):
     user: UserEmployeeCreate
     profile: EmployeeBase
     detail: Optional[EmployeeDetailBase] = None
     role_ids: Optional[List[str]] = None
+    titles_depan: Optional[List[str]] = None
+    titles_belakang: Optional[List[str]] = None
 
 class EmployeeUpdate(BaseModel):
     niy: Optional[str] = Field(None, min_length=3, max_length=100, description="NIY minimal 3 karakter")
@@ -76,6 +97,8 @@ class EmployeeUpdate(BaseModel):
     status: Optional[bool] = None
     detail: Optional[EmployeeDetailBase] = None
     role_ids: Optional[List[str]] = None
+    titles_depan: Optional[List[str]] = None
+    titles_belakang: Optional[List[str]] = None
 
     @field_validator('niy')
     @classmethod
@@ -142,6 +165,8 @@ class EmployeeResponse(EmployeeBase):
     updated_at: datetime
     detail: Optional[EmployeeDetailBase] = None
     user: Optional[UserResponse] = None
+    titles: Optional[List[TitleResponse]] = None
+    formatted_name: Optional[str] = None
 
     class Config:
         from_attributes = True

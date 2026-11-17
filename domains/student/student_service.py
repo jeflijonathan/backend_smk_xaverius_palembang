@@ -102,6 +102,7 @@ class StudentService:
         profile_data = {
             "nis": student_data.nis,
             "nisn": student_data.nisn,
+            "nik": student_data.nik or None,
             "first_name": student_data.first_name,
             "last_name": student_data.last_name,
             "email": str(student_data.email).strip() if student_data.email else None,
@@ -197,7 +198,7 @@ class StudentService:
             user_data["full_name"] = f"{first_name} {last_name}".strip()
 
         valid_student_cols = {
-            "nis", "nisn", "first_name", "last_name", "gender",
+            "nis", "nisn", "nik", "first_name", "last_name", "gender",
             "rt", "rw", "birth_place", "birth_date", "zip_code",
             "address", "status", "email", "phone_number", "profile_url"
         }

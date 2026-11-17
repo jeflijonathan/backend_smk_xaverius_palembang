@@ -1,17 +1,20 @@
+from typing import Optional
 from fastapi import Depends, status
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from domains.employee.employee_service import EmployeeService
-from domains.employee.dto.employee_schema import EmployeeCreate, EmployeeUpdate, EmployeeResponse
+from domains.employee.dto.employee_schema import EmployeeCreate, EmployeeUpdate, EmployeeResponse, AcademicTitleResponse
 from common.base.baseController import BaseController, PaginationParams
-from domains.auth.auth_middleware import require_roles
+from domains.auth.auth_middleware import require_roles, get_current_user_payload
+from domains.employee.employee_model import EmployeeModel
+from sqlalchemy.orm import joinedload
 
 class EmployeeController(BaseController, prefix="/employees", tags=["Employees"]):
     _service = EmployeeService()
 
     @classmethod
     def register_routes(cls):
-        cls.router.dependencies.append(Depends(require_roles(["tu", "kurikulum"])))
+        cls.router.dependencies.append(Depends(require_roles(["tu", "kurikulum", "admin", "superadmin", "guru", "walikelas"])))
         @cls.router.get("/", status_code=status.HTTP_200_OK)
         def get_employees(pagination: PaginationParams = Depends(),db: Session = Depends(get_db)):
             try:
@@ -31,6 +34,42 @@ class EmployeeController(BaseController, prefix="/employees", tags=["Employees"]
                     limit=pagination.limit,
                     message="Employees retrieved successfully",
                 )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/me", status_code=status.HTTP_200_OK)
+        def get_my_employee_profile(payload: dict = Depends(get_current_user_payload), db: Session = Depends(get_db)):
+            try:
+                user_id = payload.get("sub")
+                employee = db.query(EmployeeModel).options(joinedload(EmployeeModel.user), joinedload(EmployeeModel.detail)).filter(EmployeeModel.user_id == user_id, EmployeeModel.deleted_at == None).first()
+                if not employee:
+                    cls.handle_error(detail="Employee profile not found", status_code=status.HTTP_404_NOT_FOUND)
+                res_data = EmployeeResponse.model_validate(employee).model_dump()
+                return cls.handle_success(data=res_data, message="Employee profile retrieved successfully")
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.patch("/me", status_code=status.HTTP_200_OK)
+        def update_my_employee_profile(data: EmployeeUpdate, payload: dict = Depends(get_current_user_payload), db: Session = Depends(get_db)):
+            try:
+                user_id = payload.get("sub")
+                employee = db.query(EmployeeModel).filter(EmployeeModel.user_id == user_id, EmployeeModel.deleted_at == None).first()
+                if not employee:
+                    cls.handle_error(detail="Employee profile not found", status_code=status.HTTP_404_NOT_FOUND)
+                updated = cls._service.update(db, employee.id, data)
+                res_data = EmployeeResponse.model_validate(updated).model_dump()
+                return cls.handle_success(data=res_data, message="Employee profile updated successfully")
+            except ValueError as error:
+                cls.handle_error(detail=str(error), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/academic-titles", status_code=status.HTTP_200_OK)
+        def get_academic_titles(type: Optional[str] = None, db: Session = Depends(get_db)):
+            try:
+                titles = cls._service.get_academic_titles(db, title_type=type)
+                data = [AcademicTitleResponse.model_validate(t).model_dump() for t in titles]
+                return cls.handle_success(data=data, message="Academic titles retrieved successfully")
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

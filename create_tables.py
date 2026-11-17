@@ -4,8 +4,6 @@ import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config.database.db import engine, Base
-
-# Import all models to ensure they are registered with the Base metadata
 import domains.auth.role_model
 import domains.student.student_model
 import domains.employee.employee_model

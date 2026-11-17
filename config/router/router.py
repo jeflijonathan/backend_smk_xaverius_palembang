@@ -139,22 +139,34 @@ class Router:
         from domains.classroom.classroom_controller import ClassroomController
         self.app.include_router(ClassroomController.get_router(), prefix="/api")
 
+        from domains.teaching.teaching_controller import TeachingStaffController
+        self.app.include_router(TeachingStaffController.get_router(), prefix="/api")
+
         from domains.schedule.schedule_controller import (
             CategoryScheduleTimeController,
             ScheduleTimeController,
             ScheduleController,
             JenisJamController,
+            RosterScheduleController,
+            MatrixScheduleController,
+            TeacherScheduleRequestController,
         )
         self.app.include_router(CategoryScheduleTimeController.get_router(), prefix="/api")
         self.app.include_router(ScheduleTimeController.get_router(), prefix="/api")
         self.app.include_router(ScheduleController.get_router(), prefix="/api")
         self.app.include_router(JenisJamController.get_router(), prefix="/api")
+        self.app.include_router(RosterScheduleController.get_router(), prefix="/api")
+        self.app.include_router(MatrixScheduleController.get_router(), prefix="/api")
+        self.app.include_router(TeacherScheduleRequestController.get_router(), prefix="/api")
 
         from domains.effectiveWeek.effective_week_controller import EffectiveWeekController
         self.app.include_router(EffectiveWeekController.get_router(), prefix="/api")
 
         from domains.announcement.announcement_controller import AnnouncementController
         self.app.include_router(AnnouncementController.get_router(), prefix="/api")
+
+        from domains.academicCalendar.academic_calendar_controller import AcademicCalendarController
+        self.app.include_router(AcademicCalendarController.get_router(), prefix="/api")
 
         from fastapi.staticfiles import StaticFiles
         import os

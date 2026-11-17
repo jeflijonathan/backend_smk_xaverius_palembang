@@ -4,7 +4,9 @@ from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
 from common.utils.file_location import move_temp_to_location
 from domains.student.student_service import StudentService
-from domains.auth.auth_middleware import require_roles
+from domains.auth.auth_middleware import require_roles, get_current_user_payload
+from domains.student.student_model import StudentModel
+from sqlalchemy.orm import joinedload
 from domains.student.dto.student_dto import (
     CreateStudentDTO,
     UpdateStudentDTO,
@@ -17,7 +19,7 @@ class StudentController(BaseController, prefix="/students", tags=["Students"]):
 
     @classmethod
     def register_routes(cls):
-        cls.router.dependencies.append(Depends(require_roles(["tu", "kurikulum"])))
+        cls.router.dependencies.append(Depends(require_roles(["tu", "kurikulum", "admin", "superadmin", "student", "pengurus kelas"])))
         @cls.router.get("/", status_code=status.HTTP_200_OK)
         def get_all(
             pagination: PaginationParams = Depends(),
@@ -45,6 +47,33 @@ class StudentController(BaseController, prefix="/students", tags=["Students"]):
             except Exception as error:
                 cls.handle_error(detail=str(error))
                 
+        @cls.router.get("/me", status_code=status.HTTP_200_OK)
+        def get_my_profile(payload: dict = Depends(get_current_user_payload), db: Session = Depends(get_db)):
+            try:
+                user_id = payload.get("sub")
+                student = db.query(StudentModel).options(joinedload(StudentModel.user), joinedload(StudentModel.parents)).filter(StudentModel.user_id == user_id, StudentModel.deleted_at == None).first()
+                if not student:
+                    cls.handle_error(detail="Student profile not found", status_code=status.HTTP_404_NOT_FOUND)
+                res_data = StudentResponseDTO.from_orm_student(student).model_dump()
+                return cls.handle_success(data=res_data, message="Student profile retrieved successfully")
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.put("/me", status_code=status.HTTP_200_OK)
+        def update_my_profile(update_data: UpdateStudentDTO, payload: dict = Depends(get_current_user_payload), db: Session = Depends(get_db)):
+            try:
+                user_id = payload.get("sub")
+                student = db.query(StudentModel).filter(StudentModel.user_id == user_id, StudentModel.deleted_at == None).first()
+                if not student:
+                    cls.handle_error(detail="Student profile not found", status_code=status.HTTP_404_NOT_FOUND)
+                updated = cls._student_service.update_student(db, student.id, update_data)
+                res_data = StudentResponseDTO.from_orm_student(updated).model_dump()
+                return cls.handle_success(data=res_data, message="Student profile updated successfully")
+            except ValueError as error:
+                cls.handle_error(detail=str(error), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
         @cls.router.get("/{student_id}", status_code=status.HTTP_200_OK)
         def get_by_id(student_id: str, db: Session = Depends(get_db)):
             try:

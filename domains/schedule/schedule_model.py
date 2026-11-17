@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Boolean, ForeignKey
+from sqlalchemy import Column, String, Boolean, ForeignKey, Text, Integer
 from sqlalchemy.orm import relationship, synonym
 from config.database.db import Base
 from common.consts.timestamps import Timestamps
@@ -94,3 +94,84 @@ class ScheduleModel(Base, Timestamps):
     )
     class_ = relationship("ClassModel", back_populates="schedules")
     schedule_time = relationship("ScheduleTimeModel", back_populates="schedules")
+
+
+class SchoolRosterModel(Base, Timestamps):
+    __tablename__ = "school_rosters"
+
+    id_school_roster = Column(
+        String(36), primary_key=True, default=generate_uuid, nullable=False
+    )
+    id = synonym("id_school_roster")
+
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    schedules = Column(Text, nullable=False)
+    is_synced = Column(Boolean, default=True, nullable=False)
+
+    school_information = relationship(
+        "SchoolInformationModel",
+        foreign_keys=[id_school_information],
+    )
+
+
+class SchoolMatrixScheduleModel(Base, Timestamps):
+    __tablename__ = "school_matrix_schedules"
+
+    id_matrix_schedule = Column(
+        String(36), primary_key=True, default=generate_uuid, nullable=False
+    )
+    id = synonym("id_matrix_schedule")
+
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    matrix_data = Column(Text, nullable=False)
+    teachers_data = Column(Text, nullable=True)
+    guru_piket_data = Column(Text, nullable=True)
+    classes_data = Column(Text, nullable=True)
+    is_synced = Column(Boolean, default=True, nullable=False)
+    status = Column(Boolean, default=True, nullable=False)
+
+    school_information = relationship(
+        "SchoolInformationModel",
+        foreign_keys=[id_school_information],
+    )
+
+
+class TeacherScheduleRequestModel(Base, Timestamps):
+    __tablename__ = "teacher_schedule_requests"
+
+    id_schedule_request = Column(
+        String(36), primary_key=True, default=generate_uuid, nullable=False
+    )
+    id = synonym("id_schedule_request")
+
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=True,
+    )
+    teacher_code = Column(Integer, nullable=False)
+    teacher_name = Column(String(255), nullable=False)
+    subject_name = Column(String(255), nullable=False)
+    preferred_slots = Column(Text, nullable=False)  # JSON string array
+    status = Column(String(50), default="VALID", nullable=False)  # VALID / CONFLICT / PENDING
+    status_text = Column(String(100), default="Tersedia & Bebas Bentrok", nullable=False)
+    conflict_reason = Column(Text, nullable=True)
+    notes = Column(Text, nullable=True)
+
+    school_information = relationship(
+        "SchoolInformationModel",
+        foreign_keys=[id_school_information],
+    )
+
+
+

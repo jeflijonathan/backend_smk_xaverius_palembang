@@ -63,6 +63,7 @@ class CreateStudentDTO(BaseModel):
     # Student Profile
     nis: str = Field(..., min_length=1, max_length=100)
     nisn: str = Field(..., min_length=1, max_length=100)
+    nik: Optional[str] = Field(None, max_length=50)
     first_name: str = Field(..., min_length=1, max_length=50)
     last_name: str = Field(..., min_length=1, max_length=50)
     gender: str = Field("L", max_length=1)
@@ -111,6 +112,7 @@ class UpdateStudentDTO(BaseModel):
 
     nis: Optional[str] = Field(None, min_length=1, max_length=100)
     nisn: Optional[str] = Field(None, min_length=1, max_length=100)
+    nik: Optional[str] = Field(None, max_length=50)
     first_name: Optional[str] = Field(None, min_length=1, max_length=50)
     last_name: Optional[str] = Field(None, min_length=1, max_length=50)
     gender: Optional[str] = Field(None, max_length=1)
@@ -165,6 +167,7 @@ class StudentResponseDTO(BaseModel):
     user_id: str
     nis: str
     nisn: str
+    nik: Optional[str] = None
     first_name: str
     last_name: str
     gender: Optional[str] = "L"

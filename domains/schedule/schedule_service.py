@@ -1,9 +1,13 @@
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
+import json
 from sqlalchemy.orm import Session
 from domains.schedule.schedule_repository import (
     CategoryScheduleTimeRepository,
     ScheduleTimeRepository,
     ScheduleRepository,
+    SchoolRosterRepository,
+    SchoolMatrixScheduleRepository,
+    TeacherScheduleRequestRepository,
 )
 from domains.schedule.dto.schedule_dto import (
     CategoryScheduleTimeCreate,
@@ -12,6 +16,8 @@ from domains.schedule.dto.schedule_dto import (
     ScheduleTimeUpdate,
     ScheduleCreate,
     ScheduleUpdate,
+    TeacherScheduleRequestCreate,
+    TeacherScheduleRequestUpdate,
 )
 
 
@@ -20,6 +26,9 @@ class ScheduleService:
         self.category_time_repo = CategoryScheduleTimeRepository()
         self.schedule_time_repo = ScheduleTimeRepository()
         self.schedule_repo = ScheduleRepository()
+        self.school_roster_repo = SchoolRosterRepository()
+        self.school_matrix_repo = SchoolMatrixScheduleRepository()
+        self.request_repo = TeacherScheduleRequestRepository()
 
     # CategoryScheduleTime methods
     def get_all_category_times(self, db: Session) -> List:
@@ -74,3 +83,372 @@ class ScheduleService:
 
     def delete_schedule(self, db: Session, id_schendule: str):
         return self.schedule_repo.delete(db, {"id_schendule": id_schendule})
+
+    # School Roster methods per id_school_information
+    def get_roster_by_school_info(self, db: Session, id_school_information: str) -> Optional[Dict[str, Any]]:
+        record = self.school_roster_repo.find_by_school_information(db, id_school_information)
+        if not record:
+            return None
+        return {
+            "id_school_roster": record.id_school_roster,
+            "id_school_information": record.id_school_information,
+            "schedules": json.loads(record.schedules) if record.schedules else {},
+            "is_synced": bool(record.is_synced),
+            "created_at": str(record.created_at) if record.created_at else None,
+            "updated_at": str(record.updated_at) if record.updated_at else None,
+        }
+
+    def save_roster_by_school_info(
+        self, db: Session, id_school_information: str, schedules: Dict[str, Any], is_synced: bool = True
+    ) -> Dict[str, Any]:
+        record = self.school_roster_repo.find_by_school_information(db, id_school_information)
+        schedules_str = json.dumps(schedules)
+        if record:
+            self.school_roster_repo.update(
+                db,
+                {"id_school_information": id_school_information},
+                {"schedules": schedules_str, "is_synced": is_synced},
+            )
+        else:
+            self.school_roster_repo.create(
+                db,
+                {
+                    "id_school_information": id_school_information,
+                    "schedules": schedules_str,
+                    "is_synced": is_synced,
+                },
+            )
+        return self.get_roster_by_school_info(db, id_school_information)
+
+    def get_matrix_by_school_info(self, db: Session, id_school_information: str) -> Optional[Dict[str, Any]]:
+        record = self.school_matrix_repo.find_by_school_information(db, id_school_information)
+        if not record:
+            return None
+        
+        matrix_parsed = json.loads(record.matrix_data) if isinstance(record.matrix_data, str) else record.matrix_data
+        teachers_parsed = json.loads(record.teachers_data) if record.teachers_data and isinstance(record.teachers_data, str) else (record.teachers_data or [])
+        guru_piket_parsed = json.loads(record.guru_piket_data) if record.guru_piket_data and isinstance(record.guru_piket_data, str) else (record.guru_piket_data or [])
+        classes_parsed = json.loads(record.classes_data) if record.classes_data and isinstance(record.classes_data, str) else (record.classes_data or [])
+
+        return {
+            "id_matrix_schedule": record.id_matrix_schedule,
+            "id_school_information": record.id_school_information,
+            "matrix_data": matrix_parsed,
+            "teachers_data": teachers_parsed,
+            "guru_piket_data": guru_piket_parsed,
+            "classes_data": classes_parsed,
+            "is_synced": record.is_synced,
+            "status": record.status,
+            "updated_at": str(record.updated_at) if hasattr(record, "updated_at") and record.updated_at else None,
+        }
+
+    def save_matrix_by_school_info(
+        self,
+        db: Session,
+        id_school_information: str,
+        matrix_data: Any,
+        teachers_data: Any = None,
+        guru_piket_data: Any = None,
+        classes_data: Any = None,
+        is_synced: bool = True,
+    ) -> Dict[str, Any]:
+        matrix_str = json.dumps(matrix_data) if not isinstance(matrix_data, str) else matrix_data
+        teachers_str = json.dumps(teachers_data) if teachers_data is not None and not isinstance(teachers_data, str) else teachers_data
+        guru_piket_str = json.dumps(guru_piket_data) if guru_piket_data is not None and not isinstance(guru_piket_data, str) else guru_piket_data
+        classes_str = json.dumps(classes_data) if classes_data is not None and not isinstance(classes_data, str) else classes_data
+
+        record = self.school_matrix_repo.find_by_school_information(db, id_school_information)
+        if record:
+            self.school_matrix_repo.update(
+                db,
+                {"id_school_information": id_school_information},
+                {
+                    "matrix_data": matrix_str,
+                    "teachers_data": teachers_str,
+                    "guru_piket_data": guru_piket_str,
+                    "classes_data": classes_str,
+                    "is_synced": is_synced,
+                },
+            )
+        else:
+            self.school_matrix_repo.create(
+                db,
+                {
+                    "id_school_information": id_school_information,
+                    "matrix_data": matrix_str,
+                    "teachers_data": teachers_str,
+                    "guru_piket_data": guru_piket_str,
+                    "classes_data": classes_str,
+                    "is_synced": is_synced,
+                    "status": True,
+                },
+            )
+
+        # Sinkronkan ke tabel relasional schedules & schedule_times
+        try:
+            self.sync_relational_schedules(
+                db,
+                id_school_information=id_school_information,
+                matrix_data=matrix_data,
+                teachers_data=teachers_data,
+                classes_data=classes_data,
+            )
+        except Exception as e:
+            print(f"[Warning Sync Relational Schedules]: {e}")
+
+        return self.get_matrix_by_school_info(db, id_school_information)
+
+    def sync_relational_schedules(
+        self,
+        db: Session,
+        id_school_information: str,
+        matrix_data: Any,
+        teachers_data: Any = None,
+        classes_data: Any = None,
+    ) -> Dict[str, Any]:
+        from domains.schedule.schedule_model import CategoryScheduleTimeModel, ScheduleTimeModel, ScheduleModel
+        from domains.classes.class_model import ClassModel
+        from domains.employee.employee_model import EmployeeModel
+        from domains.categorySubject.category_subject_model import CategorySubjectModel
+        from domains.teacherSubject.teacher_subject_model import TeacherSubjectModel
+
+        if isinstance(matrix_data, str):
+            matrix_data = json.loads(matrix_data)
+        if isinstance(teachers_data, str):
+            teachers_data = json.loads(teachers_data)
+        if isinstance(classes_data, str):
+            classes_data = json.loads(classes_data)
+
+        if not isinstance(matrix_data, list):
+            return {"synced_count": 0}
+
+        # 1. Pastikan Kategori Waktu ada di tabel category_schedule_times
+        categories = {c.name: c.id_category_schendule_time for c in db.query(CategoryScheduleTimeModel).all()}
+        if "KBM" not in categories:
+            kbm_cat = CategoryScheduleTimeModel(name="KBM", status=True)
+            db.add(kbm_cat)
+            db.flush()
+            categories["KBM"] = kbm_cat.id_category_schendule_time
+        if "Khusus" not in categories:
+            khusus_cat = CategoryScheduleTimeModel(name="Khusus", status=True)
+            db.add(khusus_cat)
+            db.flush()
+            categories["Khusus"] = khusus_cat.id_category_schendule_time
+
+        # 2. Map Kelas (nama kelas -> id_class)
+        class_map = {}
+        db_classes = db.query(ClassModel).all()
+        for c in db_classes:
+            if c.name:
+                class_map[c.name.strip().upper()] = c.id_class
+            class_map[c.id_class] = c.id_class
+
+        # 3. Map Guru Pengajar & Kategori Mapel
+        teacher_map = {}
+        default_emp = db.query(EmployeeModel).first()
+        default_cs = db.query(CategorySubjectModel).first()
+
+        ts_list = db.query(TeacherSubjectModel).all()
+        ts_by_teacher_id = {}
+        for ts in ts_list:
+            if ts.id_teacher:
+                ts_by_teacher_id[ts.id_teacher] = ts
+
+        if teachers_data and isinstance(teachers_data, list):
+            for t in teachers_data:
+                code = t.get("code")
+                teacher_id = t.get("teacherId") or (default_emp.id if default_emp else None)
+                cat_id = None
+                if teacher_id and teacher_id in ts_by_teacher_id:
+                    cat_id = ts_by_teacher_id[teacher_id].id_category_subject
+                if not cat_id and default_cs:
+                    cat_id = default_cs.id_category_subject
+
+                teacher_map[code] = {
+                    "id_duty_teacher": teacher_id,
+                    "id_category_subject": cat_id,
+                }
+
+        # 4. Kumpulkan ID kelas yang terlibat dan bersihkan jadwal lama
+        involved_class_ids = set()
+        for row in matrix_data:
+            class_cells = row.get("classCells", {})
+            for cname in class_cells.keys():
+                cid = class_map.get(cname.strip().upper())
+                if cid:
+                    involved_class_ids.add(cid)
+
+        if involved_class_ids:
+            db.query(ScheduleModel).filter(
+                ScheduleModel.id_class.in_(list(involved_class_ids))
+            ).delete(synchronize_session=False)
+
+        synced_count = 0
+        # 5. Insert jadwal terisi ke relasi schedule_times dan schedules
+        for row in matrix_data:
+            hari = row.get("day", "Senin")
+            time_range = row.get("timeRange", "07:00 - 07:45")
+            parts = time_range.split("-")
+            jam_awal = parts[0].strip() if len(parts) > 0 else "07:00"
+            jam_akhir = parts[1].strip() if len(parts) > 1 else "07:45"
+
+            st_obj = db.query(ScheduleTimeModel).filter(
+                ScheduleTimeModel.hari == hari,
+                ScheduleTimeModel.jam_awal == jam_awal,
+                ScheduleTimeModel.jam_akhir == jam_akhir,
+            ).first()
+
+            if not st_obj:
+                is_special = row.get("specialActivity") is not None
+                cat_id = categories.get("Khusus") if is_special else categories.get("KBM")
+                st_obj = ScheduleTimeModel(
+                    hari=hari,
+                    jam_awal=jam_awal,
+                    jam_akhir=jam_akhir,
+                    id_category_schendule_time=cat_id,
+                )
+                db.add(st_obj)
+                db.flush()
+
+            class_cells = row.get("classCells", {})
+            for cname, cell in class_cells.items():
+                tcode = cell.get("teacherCode")
+                if tcode is not None:
+                    cid = class_map.get(cname.strip().upper())
+                    tinfo = teacher_map.get(tcode)
+                    if cid and tinfo and tinfo.get("id_duty_teacher") and tinfo.get("id_category_subject"):
+                        sched = ScheduleModel(
+                            id_class=cid,
+                            id_duty_teacher=tinfo["id_duty_teacher"],
+                            id_category_subject=tinfo["id_category_subject"],
+                            id_schendule_time=st_obj.id_schendule_time,
+                            status=True,
+                        )
+                        db.add(sched)
+                        synced_count += 1
+
+        db.commit()
+        return {"synced_count": synced_count, "classes_count": len(involved_class_ids)}
+
+    def get_relational_schedules(self, db: Session, id_school_information: str) -> Dict[str, Any]:
+        from domains.schedule.schedule_model import ScheduleModel
+        from sqlalchemy.orm import joinedload
+
+        matrix_res = self.get_matrix_by_school_info(db, id_school_information)
+        schedules = (
+            db.query(ScheduleModel)
+            .options(
+                joinedload(ScheduleModel.class_),
+                joinedload(ScheduleModel.duty_teacher),
+                joinedload(ScheduleModel.category_subject),
+                joinedload(ScheduleModel.schedule_time),
+            )
+            .filter(ScheduleModel.deleted_at.is_(None))
+            .all()
+        )
+
+        schedules_data = []
+        for s in schedules:
+            schedules_data.append({
+                "id_schedule": s.id_schendule,
+                "id_class": s.id_class,
+                "class_name": s.class_.name if s.class_ else None,
+                "id_duty_teacher": s.id_duty_teacher,
+                "teacher_name": f"{s.duty_teacher.first_name or ''} {s.duty_teacher.last_name or ''}".strip() if s.duty_teacher else None,
+                "id_category_subject": s.id_category_subject,
+                "category_name": s.category_subject.name if s.category_subject else None,
+                "id_schedule_time": s.id_schendule_time,
+                "hari": s.schedule_time.hari if s.schedule_time else None,
+                "jam_awal": s.schedule_time.jam_awal if s.schedule_time else None,
+                "jam_akhir": s.schedule_time.jam_akhir if s.schedule_time else None,
+                "status": s.status,
+            })
+
+        return {
+            "matrix": matrix_res,
+            "schedules": schedules_data,
+            "total_schedules": len(schedules_data),
+        }
+
+    # Teacher Schedule Request methods
+    def get_all_schedule_requests(self, db: Session, id_school_information: Optional[str] = None) -> List[Dict[str, Any]]:
+        self.seed_initial_requests_if_empty(db)
+        if id_school_information:
+            records = self.request_repo.find_by_school_information(db, id_school_information)
+        else:
+            records = self.request_repo.find_all(db)
+
+        results = []
+        for r in records:
+            slots_parsed = json.loads(r.preferred_slots) if isinstance(r.preferred_slots, str) else r.preferred_slots
+            results.append({
+                "id_schedule_request": r.id_schedule_request,
+                "id": r.id_schedule_request,
+                "id_school_information": r.id_school_information,
+                "teacher_code": r.teacher_code,
+                "teacher_name": r.teacher_name,
+                "subject_name": r.subject_name,
+                "preferred_slots": slots_parsed,
+                "status": r.status,
+                "status_text": r.status_text,
+                "conflict_reason": r.conflict_reason,
+                "notes": r.notes,
+                "created_at": str(r.created_at) if hasattr(r, "created_at") and r.created_at else None,
+                "updated_at": str(r.updated_at) if hasattr(r, "updated_at") and r.updated_at else None,
+            })
+        return results
+
+    def create_schedule_request(self, db: Session, data: TeacherScheduleRequestCreate) -> Dict[str, Any]:
+        slots_str = json.dumps(data.preferred_slots) if not isinstance(data.preferred_slots, str) else data.preferred_slots
+        create_data = data.dict(exclude={"preferred_slots"})
+        create_data["preferred_slots"] = slots_str
+        record = self.request_repo.create(db, create_data)
+        slots_parsed = json.loads(record.preferred_slots) if isinstance(record.preferred_slots, str) else record.preferred_slots
+        return {
+            "id_schedule_request": record.id_schedule_request,
+            "id": record.id_schedule_request,
+            "id_school_information": record.id_school_information,
+            "teacher_code": record.teacher_code,
+            "teacher_name": record.teacher_name,
+            "subject_name": record.subject_name,
+            "preferred_slots": slots_parsed,
+            "status": record.status,
+            "status_text": record.status_text,
+            "conflict_reason": record.conflict_reason,
+            "notes": record.notes,
+            "created_at": str(record.created_at) if hasattr(record, "created_at") and record.created_at else None,
+            "updated_at": str(record.updated_at) if hasattr(record, "updated_at") and record.updated_at else None,
+        }
+
+    def update_schedule_request(self, db: Session, id_schedule_request: str, data: TeacherScheduleRequestUpdate) -> Optional[Dict[str, Any]]:
+        update_dict = data.dict(exclude_unset=True)
+        if "preferred_slots" in update_dict:
+            update_dict["preferred_slots"] = json.dumps(update_dict["preferred_slots"]) if not isinstance(update_dict["preferred_slots"], str) else update_dict["preferred_slots"]
+
+        record = self.request_repo.update(db, {"id_schedule_request": id_schedule_request}, update_dict)
+        if not record:
+            return None
+        slots_parsed = json.loads(record.preferred_slots) if isinstance(record.preferred_slots, str) else record.preferred_slots
+        return {
+            "id_schedule_request": record.id_schedule_request,
+            "id": record.id_schedule_request,
+            "id_school_information": record.id_school_information,
+            "teacher_code": record.teacher_code,
+            "teacher_name": record.teacher_name,
+            "subject_name": record.subject_name,
+            "preferred_slots": slots_parsed,
+            "status": record.status,
+            "status_text": record.status_text,
+            "conflict_reason": record.conflict_reason,
+            "notes": record.notes,
+        }
+
+    def delete_schedule_request(self, db: Session, id_schedule_request: str) -> bool:
+        return self.request_repo.delete(db, {"id_schedule_request": id_schedule_request})
+
+    def seed_initial_requests_if_empty(self, db: Session):
+        # Do not seed dummy mock teachers
+        pass
+
+
+

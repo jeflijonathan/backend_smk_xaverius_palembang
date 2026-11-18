@@ -150,6 +150,7 @@ class Router:
             RosterScheduleController,
             MatrixScheduleController,
             TeacherScheduleRequestController,
+            CategoryExtraController,
         )
         self.app.include_router(CategoryScheduleTimeController.get_router(), prefix="/api")
         self.app.include_router(ScheduleTimeController.get_router(), prefix="/api")
@@ -158,6 +159,7 @@ class Router:
         self.app.include_router(RosterScheduleController.get_router(), prefix="/api")
         self.app.include_router(MatrixScheduleController.get_router(), prefix="/api")
         self.app.include_router(TeacherScheduleRequestController.get_router(), prefix="/api")
+        self.app.include_router(CategoryExtraController.get_router(), prefix="/api")
 
         from domains.effectiveWeek.effective_week_controller import EffectiveWeekController
         self.app.include_router(EffectiveWeekController.get_router(), prefix="/api")

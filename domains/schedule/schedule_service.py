@@ -129,6 +129,7 @@ class ScheduleService:
         teachers_parsed = json.loads(record.teachers_data) if record.teachers_data and isinstance(record.teachers_data, str) else (record.teachers_data or [])
         guru_piket_parsed = json.loads(record.guru_piket_data) if record.guru_piket_data and isinstance(record.guru_piket_data, str) else (record.guru_piket_data or [])
         classes_parsed = json.loads(record.classes_data) if record.classes_data and isinstance(record.classes_data, str) else (record.classes_data or [])
+        approval_parsed = json.loads(record.approval_data) if getattr(record, "approval_data", None) and isinstance(record.approval_data, str) else (getattr(record, "approval_data", None) or None)
 
         return {
             "id_matrix_schedule": record.id_matrix_schedule,
@@ -137,6 +138,7 @@ class ScheduleService:
             "teachers_data": teachers_parsed,
             "guru_piket_data": guru_piket_parsed,
             "classes_data": classes_parsed,
+            "approval_data": approval_parsed,
             "is_synced": record.is_synced,
             "status": record.status,
             "updated_at": str(record.updated_at) if hasattr(record, "updated_at") and record.updated_at else None,
@@ -150,12 +152,14 @@ class ScheduleService:
         teachers_data: Any = None,
         guru_piket_data: Any = None,
         classes_data: Any = None,
+        approval_data: Any = None,
         is_synced: bool = True,
     ) -> Dict[str, Any]:
         matrix_str = json.dumps(matrix_data) if not isinstance(matrix_data, str) else matrix_data
         teachers_str = json.dumps(teachers_data) if teachers_data is not None and not isinstance(teachers_data, str) else teachers_data
         guru_piket_str = json.dumps(guru_piket_data) if guru_piket_data is not None and not isinstance(guru_piket_data, str) else guru_piket_data
         classes_str = json.dumps(classes_data) if classes_data is not None and not isinstance(classes_data, str) else classes_data
+        approval_str = json.dumps(approval_data) if approval_data is not None and not isinstance(approval_data, str) else approval_data
 
         record = self.school_matrix_repo.find_by_school_information(db, id_school_information)
         if record:
@@ -167,6 +171,7 @@ class ScheduleService:
                     "teachers_data": teachers_str,
                     "guru_piket_data": guru_piket_str,
                     "classes_data": classes_str,
+                    "approval_data": approval_str,
                     "is_synced": is_synced,
                 },
             )
@@ -179,6 +184,7 @@ class ScheduleService:
                     "teachers_data": teachers_str,
                     "guru_piket_data": guru_piket_str,
                     "classes_data": classes_str,
+                    "approval_data": approval_str,
                     "is_synced": is_synced,
                     "status": True,
                 },
@@ -449,6 +455,103 @@ class ScheduleService:
     def seed_initial_requests_if_empty(self, db: Session):
         # Do not seed dummy mock teachers
         pass
+
+    def get_all_category_extras(self, db: Session):
+        from domains.schedule.schedule_model import CategoryExtraModel
+        self.seed_default_category_extras_if_empty(db)
+        records = db.query(CategoryExtraModel).filter(CategoryExtraModel.deleted_at.is_(None)).order_by(CategoryExtraModel.name.asc()).all()
+        return [
+            {
+                "id_category_extra": r.id_category_extra,
+                "id": r.id_category_extra,
+                "name": r.name,
+                "description": r.description,
+                "status": r.status,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            for r in records
+        ]
+
+    def create_category_extra(self, db: Session, name: str, description: Optional[str] = None, status: bool = True):
+        from domains.schedule.schedule_model import CategoryExtraModel
+        extra = CategoryExtraModel(name=name, description=description, status=status)
+        db.add(extra)
+        db.commit()
+        db.refresh(extra)
+        return {
+            "id_category_extra": extra.id_category_extra,
+            "id": extra.id_category_extra,
+            "name": extra.name,
+            "description": extra.description,
+            "status": extra.status,
+            "created_at": extra.created_at.isoformat() if extra.created_at else None,
+            "updated_at": extra.updated_at.isoformat() if extra.updated_at else None,
+        }
+
+    def update_category_extra(
+        self,
+        db: Session,
+        id_category_extra: str,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        status: Optional[bool] = None,
+    ):
+        from domains.schedule.schedule_model import CategoryExtraModel
+        record = db.query(CategoryExtraModel).filter(
+            CategoryExtraModel.id_category_extra == id_category_extra,
+            CategoryExtraModel.deleted_at.is_(None)
+        ).first()
+        if not record:
+            return None
+        if name is not None:
+            record.name = name
+        if description is not None:
+            record.description = description
+        if status is not None:
+            record.status = status
+        db.commit()
+        db.refresh(record)
+        return {
+            "id_category_extra": record.id_category_extra,
+            "id": record.id_category_extra,
+            "name": record.name,
+            "description": record.description,
+            "status": record.status,
+            "created_at": record.created_at.isoformat() if record.created_at else None,
+            "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+        }
+
+    def delete_category_extra(self, db: Session, id_category_extra: str):
+        from domains.schedule.schedule_model import CategoryExtraModel
+        record = db.query(CategoryExtraModel).filter(CategoryExtraModel.id_category_extra == id_category_extra).first()
+        if record:
+            db.delete(record)
+            db.commit()
+            return True
+        return False
+
+    def seed_default_category_extras_if_empty(self, db: Session):
+        from domains.schedule.schedule_model import CategoryExtraModel
+        try:
+            count = db.query(CategoryExtraModel).filter(CategoryExtraModel.deleted_at.is_(None)).count()
+            if count == 0:
+                defaults = [
+                    {"name": "Pramuka", "description": "Ekstrakurikuler Wajib Kepramukaan"},
+                    {"name": "PMR", "description": "Palang Merah Remaja"},
+                    {"name": "Paskibra", "description": "Pasukan Pengibar Bendera"},
+                    {"name": "Futsal / Olahraga", "description": "Pengembangan Bakat Olahraga"},
+                    {"name": "Seni Tari & Musik", "description": "Pengembangan Bakat Seni Budaya"},
+                    {"name": "Rohani / Katolik", "description": "Pembinaan Rohani Siswa"},
+                    {"name": "English Club", "description": "Klub Bahasa Inggris"},
+                    {"name": "IT & Robotika", "description": "Pengembangan Keterampilan Komputer & Teknologi"},
+                ]
+                for d in defaults:
+                    db.add(CategoryExtraModel(name=d["name"], description=d["description"], status=True))
+                db.commit()
+        except Exception:
+            db.rollback()
+
 
 
 

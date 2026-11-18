@@ -137,6 +137,7 @@ class SchoolMatrixScheduleModel(Base, Timestamps):
     teachers_data = Column(Text, nullable=True)
     guru_piket_data = Column(Text, nullable=True)
     classes_data = Column(Text, nullable=True)
+    approval_data = Column(Text, nullable=True)
     is_synced = Column(Boolean, default=True, nullable=False)
     status = Column(Boolean, default=True, nullable=False)
 
@@ -172,6 +173,20 @@ class TeacherScheduleRequestModel(Base, Timestamps):
         "SchoolInformationModel",
         foreign_keys=[id_school_information],
     )
+
+
+class CategoryExtraModel(Base, Timestamps):
+    __tablename__ = "category_extras"
+
+    id_category_extra = Column(
+        String(36), primary_key=True, default=generate_uuid, nullable=False
+    )
+    id = synonym("id_category_extra")
+
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    status = Column(Boolean, default=True, nullable=False)
+
 
 
 

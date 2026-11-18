@@ -421,6 +421,7 @@ class MatrixScheduleSaveRequest(BaseModel):
     teachers_data: Optional[Any] = None
     guru_piket_data: Optional[Any] = None
     classes_data: Optional[Any] = None
+    approval_data: Optional[Any] = None
     is_synced: Optional[bool] = True
 
 
@@ -465,6 +466,7 @@ class MatrixScheduleController(
                     teachers_data=data.teachers_data,
                     guru_piket_data=data.guru_piket_data,
                     classes_data=data.classes_data,
+                    approval_data=data.approval_data,
                     is_synced=data.is_synced if data.is_synced is not None else True,
                 )
                 return cls.handle_success(
@@ -547,6 +549,95 @@ class TeacherScheduleRequestController(
                 cls.handle_error(detail=str(error))
 
 
+class CategoryExtraCreateRequest(BaseModel):
+    name: str
+    description: Optional[str] = None
+    status: Optional[bool] = True
+
+
+class CategoryExtraUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[bool] = None
+
+
+class CategoryExtraController(
+    BaseController, prefix="/category-extras", tags=["Category Extras"]
+):
+    @classmethod
+    def register_routes(cls):
+        @cls.router.get("", status_code=status.HTTP_200_OK)
+        @cls.router.get("/", status_code=status.HTTP_200_OK)
+        def get_all(db: Session = Depends(get_db)):
+            try:
+                records = _service.get_all_category_extras(db)
+                return cls.handle_success(
+                    data=records, message="Berhasil mengambil daftar kategori ekstra"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("", status_code=status.HTTP_201_CREATED)
+        @cls.router.post("/", status_code=status.HTTP_201_CREATED)
+        def create(data: CategoryExtraCreateRequest, db: Session = Depends(get_db)):
+            try:
+                record = _service.create_category_extra(
+                    db,
+                    name=data.name,
+                    description=data.description,
+                    status=data.status if data.status is not None else True,
+                )
+                return cls.handle_success(
+                    data=record,
+                    message="Kategori ekstra berhasil dibuat",
+                    status_code=status.HTTP_201_CREATED,
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.put("/{id_category_extra}", status_code=status.HTTP_200_OK)
+        def update(
+            id_category_extra: str,
+            data: CategoryExtraUpdateRequest,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                record = _service.update_category_extra(
+                    db,
+                    id_category_extra=id_category_extra,
+                    name=data.name,
+                    description=data.description,
+                    status=data.status,
+                )
+                if not record:
+                    cls.handle_error(
+                        detail=f"Kategori ekstra dengan id {id_category_extra} tidak ditemukan",
+                        status_code=status.HTTP_404_NOT_FOUND,
+                    )
+                return cls.handle_success(
+                    data=record,
+                    message="Kategori ekstra berhasil diperbarui",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.delete("/{id_category_extra}", status_code=status.HTTP_200_OK)
+        def delete(id_category_extra: str, db: Session = Depends(get_db)):
+            try:
+                success = _service.delete_category_extra(db, id_category_extra)
+                if not success:
+                    cls.handle_error(
+                        detail=f"Kategori ekstra dengan id {id_category_extra} tidak ditemukan",
+                        status_code=status.HTTP_404_NOT_FOUND,
+                    )
+                return cls.handle_success(
+                    data={"id_category_extra": id_category_extra},
+                    message="Kategori ekstra berhasil dihapus",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+
 CategoryScheduleTimeController.register_routes()
 ScheduleTimeController.register_routes()
 ScheduleController.register_routes()
@@ -554,5 +645,6 @@ JenisJamController.register_routes()
 RosterScheduleController.register_routes()
 MatrixScheduleController.register_routes()
 TeacherScheduleRequestController.register_routes()
+CategoryExtraController.register_routes()
 
 

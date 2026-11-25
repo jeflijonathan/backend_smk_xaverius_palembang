@@ -92,3 +92,23 @@ class AttendanceSettingModel(Base, Timestamps):
     school_latitude = Column(Float, nullable=True)
     school_longitude = Column(Float, nullable=True)
     max_radius_meters = Column(Integer, default=200, nullable=False)
+
+
+class AttendanceSessionModel(Base, Timestamps):
+    __tablename__ = "attendance_sessions"
+
+    id_attendance_session = Column(
+        String(36), primary_key=True, default=generate_uuid, nullable=False
+    )
+    id = synonym("id_attendance_session")
+
+    id_school_information = Column(String(36), nullable=False, index=True)
+    id_class = Column(String(36), nullable=False, index=True)
+    date = Column(Date, nullable=False, index=True)
+    jp = Column(String(50), nullable=True)
+    subject_name = Column(String(255), nullable=True)
+
+    # Status: BELUM_DIBUKA, DIBUKA, DITUTUP
+    status = Column(String(30), default="BELUM_DIBUKA", nullable=False)
+    session_token = Column(String(100), nullable=True)
+    opened_by = Column(String(36), nullable=True)

@@ -8,10 +8,26 @@ from domains.attendance.dto.attendance_dto import (
     BatchStudentAttendanceCreateDto,
     AttendanceSettingUpdateDto,
     ScanAttendanceDto,
+    AttendanceSessionActionDto,
 )
 from domains.auth.auth_middleware import require_roles, get_current_user_payload
 
 _attendance_service = AttendanceService()
+
+STAFF_ROLES = [
+    "guru",
+    "wali_kelas",
+    "walikelas",
+    "guru_piket",
+    "kurikulum",
+    "kepala_sekolah",
+    "kesiswaan",
+    "admin",
+    "superadmin",
+    "tu",
+]
+
+ALL_ATTENDANCE_ROLES = STAFF_ROLES + ["siswa", "student"]
 
 
 class StudentAttendanceController(
@@ -19,24 +35,11 @@ class StudentAttendanceController(
 ):
     @classmethod
     def register_routes(cls):
-        cls.router.dependencies.append(
-            Depends(
-                require_roles([
-                    "guru",
-                    "wali_kelas",
-                    "walikelas",
-                    "guru_piket",
-                    "kurikulum",
-                    "kepala_sekolah",
-                    "kesiswaan",
-                    "admin",
-                    "superadmin",
-                    "tu",
-                ])
-            )
+        @cls.router.get(
+            "/check-approval",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(ALL_ATTENDANCE_ROLES))],
         )
-
-        @cls.router.get("/check-approval", status_code=status.HTTP_200_OK)
         def check_approval(
             id_school_information: str = Query(..., description="ID Informasi Sekolah / Periode"),
             db: Session = Depends(get_db),
@@ -50,7 +53,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.get("/meetings", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/meetings",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def get_academic_year_meetings(
             id_school_information: str = Query(...),
             id_class: Optional[str] = Query(None),
@@ -71,7 +78,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.get("/session-options", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/session-options",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def get_session_options(
             id_school_information: str = Query(...),
             date: str = Query(..., description="Format YYYY-MM-DD"),
@@ -94,7 +105,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.get("/teaching-slots", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/teaching-slots",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def get_teaching_slots(
             id_school_information: str = Query(...),
             day: Optional[str] = Query(None),
@@ -119,7 +134,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.get("/sheet", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/sheet",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def get_attendance_sheet(
             id_school_information: str = Query(...),
             id_class: str = Query(...),
@@ -146,7 +165,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.post("/batch", status_code=status.HTTP_200_OK)
+        @cls.router.post(
+            "/batch",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def save_batch_attendance(
             payload: BatchStudentAttendanceCreateDto,
             user_payload: dict = Depends(get_current_user_payload),
@@ -165,7 +188,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.get("/recap", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/recap",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def get_recap(
             id_school_information: str = Query(...),
             id_class: Optional[str] = Query(None),
@@ -184,7 +211,36 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.get("/settings", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/student-matrix",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(ALL_ATTENDANCE_ROLES))],
+        )
+        def get_student_matrix(
+            id_school_information: str = Query(...),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _attendance_service.get_student_attendance_matrix(
+                    db,
+                    id_school_information=id_school_information,
+                    user_payload=user_payload,
+                )
+                return cls.handle_success(
+                    data=res,
+                    message="Student attendance matrix retrieved successfully",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/settings",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def get_settings(
             user_payload: dict = Depends(get_current_user_payload),
             db: Session = Depends(get_db),
@@ -198,7 +254,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.put("/settings", status_code=status.HTTP_200_OK)
+        @cls.router.put(
+            "/settings",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
         def update_settings(
             payload: AttendanceSettingUpdateDto,
             user_payload: dict = Depends(get_current_user_payload),
@@ -215,7 +275,11 @@ class StudentAttendanceController(
             except Exception as error:
                 cls.handle_error(detail=str(error))
 
-        @cls.router.post("/scan", status_code=status.HTTP_200_OK)
+        @cls.router.post(
+            "/scan",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(ALL_ATTENDANCE_ROLES))],
+        )
         def scan_student_attendance(
             payload: ScanAttendanceDto,
             user_payload: dict = Depends(get_current_user_payload),
@@ -228,6 +292,58 @@ class StudentAttendanceController(
                 return cls.handle_success(
                     data=res,
                     message=f"Presensi {res.get('name')} berhasil dicatat.",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/session-status",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
+        def get_session_status(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            date: str = Query(...),
+            jp: Optional[str] = Query(None),
+            subject_name: Optional[str] = Query(None),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _attendance_service.get_attendance_session_status(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    date_str=date,
+                    jp=jp,
+                    subject_name=subject_name,
+                )
+                return cls.handle_success(
+                    data=res,
+                    message="Status sesi presensi berhasil diambil.",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post(
+            "/session-status",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
+        def update_session_status(
+            payload: AttendanceSessionActionDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _attendance_service.update_attendance_session_status(
+                    db, payload=payload, user_payload=user_payload
+                )
+                return cls.handle_success(
+                    data=res,
+                    message="Status pembukaan presensi berhasil diperbarui.",
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)

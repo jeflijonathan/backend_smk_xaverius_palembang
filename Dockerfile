@@ -20,6 +20,11 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+# Install runtime system deps needed for OpenCV & DeepFace
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libxcb1 libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 && \
+    rm -rf /var/lib/apt/lists/*
+
 # Copy installed packages from builder
 COPY --from=builder /install /usr/local
 

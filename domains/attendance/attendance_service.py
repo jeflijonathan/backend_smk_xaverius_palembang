@@ -5,16 +5,22 @@ import math
 import base64
 import os
 import tempfile
+import uuid
 from typing import Dict, Any, List, Optional, Set, Tuple
 from datetime import datetime, date as date_type, timedelta
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from domains.attendance.attendance_repository import AttendanceRepository
-from domains.attendance.attendance_model import StudentAttendanceModel, AttendanceSettingModel
+from domains.attendance.attendance_model import (
+    StudentAttendanceModel,
+    AttendanceSettingModel,
+    AttendanceSessionModel,
+)
 from domains.attendance.dto.attendance_dto import (
     BatchStudentAttendanceCreateDto,
     AttendanceSettingUpdateDto,
     ScanAttendanceDto,
+    AttendanceSessionActionDto,
 )
 from domains.schedule.schedule_model import SchoolMatrixScheduleModel
 from domains.classes.class_model import ClassModel, class_student_association
@@ -33,8 +39,17 @@ class AttendanceService:
         self.repository = AttendanceRepository()
 
     def is_admin_role(self, user_payload: Optional[Dict[str, Any]]) -> bool:
-        # Presensi selalu difilter berdasarkan MK & kelas yang diampu guru pada jadwal resmi.
-        return False
+        """Return True jika role dalam payload termasuk admin/bypass agar filter jadwal guru dilewati.
+        Digunakan saat validasi slot siswa agar semua slot kelas tersedia tanpa filter teacher."""
+        if not user_payload:
+            return False
+        roles = [str(r).lower() for r in (user_payload.get("roles") or [])]
+        active_role = str(user_payload.get("active_role") or "").lower()
+        bypass_roles = {"admin", "superadmin", "kurikulum", "kepala_sekolah", "tu"}
+        return bool(
+            any(r in bypass_roles for r in roles)
+            or active_role in bypass_roles
+        )
 
     def get_employee_by_user(
         self, db: Session, user_payload: Optional[Dict[str, Any]]
@@ -735,6 +750,220 @@ class AttendanceService:
             "meetings": meetings,
         }
 
+    def get_student_attendance_matrix(
+        self,
+        db: Session,
+        id_school_information: str,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Menghasilkan matriks presensi pertemuan untuk siswa per mata pelajaran dengan sistem poin (Hadir=1, Sakit=1 toleransi medis, Izin=0.5, Alpa=0)."""
+        student = (
+            db.query(StudentModel)
+            .filter(
+                (StudentModel.user_id == user_payload.get("user_id"))
+                | (StudentModel.nis == user_payload.get("identifier")),
+                StudentModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not student:
+            user_id = user_payload.get("user_id")
+            student = db.query(StudentModel).filter(StudentModel.user_id == user_id, StudentModel.deleted_at.is_(None)).first()
+            if not student and user_payload.get("identifier"):
+                student = db.query(StudentModel).filter(StudentModel.nis == user_payload.get("identifier"), StudentModel.deleted_at.is_(None)).first()
+
+        if not student:
+            raise ValueError("Data siswa tidak ditemukan untuk akun ini.")
+
+        # Cari kelas siswa (siswa bisa terdaftar di lebih dari 1 kelas lintas tahun ajaran)
+        enrolled_classes = (
+            db.query(ClassModel)
+            .join(
+                class_student_association,
+                ClassModel.id == class_student_association.c.id_class,
+            )
+            .filter(
+                class_student_association.c.id_student == student.id,
+                ClassModel.deleted_at.is_(None),
+            )
+            .all()
+        )
+        if not enrolled_classes:
+            raise ValueError(f"Siswa {student.first_name} belum terdaftar pada kelas manapun.")
+
+        # Prioritaskan kelas yang sesuai tahun ajaran, lalu pilih yang memiliki jadwal/pertemuan aktif
+        enrolled_classes.sort(
+            key=lambda c: 0 if getattr(c, "id_school_information", None) == id_school_information else 1
+        )
+
+        enrolled_class = enrolled_classes[0]
+        meetings_data: Dict[str, Any] = {"meetings": []}
+        for candidate_cls in enrolled_classes:
+            candidate_meetings = self.get_academic_year_meetings(
+                db,
+                id_school_information=id_school_information,
+                id_class=candidate_cls.id,
+                user_payload={"roles": ["admin"]},
+            )
+            if candidate_meetings.get("meetings"):
+                enrolled_class = candidate_cls
+                meetings_data = candidate_meetings
+                break
+            if candidate_cls.id == enrolled_classes[0].id:
+                meetings_data = candidate_meetings
+
+        all_meetings = meetings_data.get("meetings", [])
+
+        # Ambil seluruh data presensi siswa ini pada Tahun Ajaran & kelas ini
+        records = (
+            db.query(StudentAttendanceModel)
+            .filter(
+                StudentAttendanceModel.id_school_information == id_school_information,
+                StudentAttendanceModel.id_class == enrolled_class.id,
+                StudentAttendanceModel.id_student == student.id,
+                StudentAttendanceModel.deleted_at.is_(None),
+            )
+            .all()
+        )
+
+        att_map = {}
+        for r in records:
+            d_str = r.date.strftime("%Y-%m-%d") if r.date else ""
+            key = (str(r.subject_name or "").strip().lower(), d_str, str(r.jp or ""))
+            att_map[key] = r
+            att_map[(str(r.subject_name or "").strip().lower(), d_str)] = r
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        subjects_map: Dict[str, Dict[str, Any]] = {}
+
+        for m in all_meetings:
+            sub = str(m.get("subject_name") or "Mata Pelajaran").strip()
+            sub_key = sub.lower()
+            if sub_key not in subjects_map:
+                subjects_map[sub_key] = {
+                    "subject_name": sub,
+                    "class_name": enrolled_class.name,
+                    "teacher_name": m.get("teacher_name") or "-",
+                    "jp": m.get("jp") or "1",
+                    "time_range": m.get("time_range") or "-",
+                    "meetings": [],
+                    "total_points": 0.0,
+                    "completed_meetings": 0,
+                    "hadir_count": 0,
+                    "sakit_count": 0,
+                    "izin_count": 0,
+                    "alpa_count": 0,
+                }
+
+            d_str = m.get("date")
+            jp_str = str(m.get("jp") or "")
+            rec = att_map.get((sub_key, d_str, jp_str)) or att_map.get((sub_key, d_str))
+
+            status_code = rec.status.upper() if rec and rec.status else None
+            notes = rec.notes if rec else None
+
+            # Penilaian poin kehadiran sesuai ketentuan:
+            # Hadir = 1.0, Sakit = 1.0 (disertai toleransi medis formal), Izin = 0.5, Alpa = 0.0
+            pts = None
+            if status_code:
+                if status_code == "HADIR":
+                    pts = 1.0
+                    subjects_map[sub_key]["hadir_count"] += 1
+                elif status_code == "SAKIT":
+                    pts = 1.0
+                    subjects_map[sub_key]["sakit_count"] += 1
+                elif status_code == "IZIN":
+                    pts = 0.5
+                    subjects_map[sub_key]["izin_count"] += 1
+                elif status_code == "ALPA":
+                    pts = 0.0
+                    subjects_map[sub_key]["alpa_count"] += 1
+                subjects_map[sub_key]["total_points"] += pts
+                subjects_map[sub_key]["completed_meetings"] += 1
+            elif d_str < today_str and m.get("is_recorded"):
+                status_code = "ALPA"
+                pts = 0.0
+                subjects_map[sub_key]["alpa_count"] += 1
+                subjects_map[sub_key]["completed_meetings"] += 1
+
+            subjects_map[sub_key]["meetings"].append({
+                "pertemuan_ke": m.get("pertemuan_ke"),
+                "date": d_str,
+                "day": m.get("day"),
+                "semester": m.get("semester"),
+                "jp": m.get("jp"),
+                "time_range": m.get("time_range"),
+                "status": status_code,
+                "points": pts,
+                "notes": notes,
+                "is_future": d_str > today_str,
+            })
+
+        # Hitung Persentase kehadiran = (jumlah point / total pertemuan berjalan) * 100%
+        subject_list = []
+        total_points_all = 0.0
+        total_completed_all = 0
+        below_threshold_count = 0
+        max_meetings_count = 0
+
+        for sub_key, data in subjects_map.items():
+            completed = data["completed_meetings"]
+            pts = data["total_points"]
+            total_points_all += pts
+            total_completed_all += completed
+
+            if completed > 0:
+                pct = round((pts / completed) * 100.0, 1)
+            else:
+                pct = 100.0
+
+            data["percentage"] = pct
+            data["is_below_threshold"] = (pct < 75.0 and completed > 0)
+            if data["is_below_threshold"]:
+                below_threshold_count += 1
+
+            if len(data["meetings"]) > max_meetings_count:
+                max_meetings_count = len(data["meetings"])
+
+            subject_list.append(data)
+
+        subject_list.sort(key=lambda x: x["subject_name"])
+
+        overall_pct = (
+            round((total_points_all / total_completed_all) * 100.0, 1)
+            if total_completed_all > 0
+            else 100.0
+        )
+
+        return {
+            "student": {
+                "id": student.id,
+                "name": f"{student.first_name} {student.last_name or ''}".strip(),
+                "nis": student.nis,
+                "nisn": student.nisn,
+                "profile_url": student.profile_url,
+                "class_id": enrolled_class.id,
+                "class_name": enrolled_class.name,
+            },
+            "overall": {
+                "average_percentage": overall_pct,
+                "total_points": total_points_all,
+                "total_completed": total_completed_all,
+                "subjects_below_75": below_threshold_count,
+                "total_subjects": len(subject_list),
+                "threshold": 75.0,
+            },
+            "point_rules": {
+                "HADIR": 1.0,
+                "SAKIT": 1.0,
+                "IZIN": 0.5,
+                "ALPA": 0.0,
+                "formula": "Persentase = (Jumlah Poin / Total Pertemuan) * 100%",
+            },
+            "max_meetings": max(max_meetings_count, 16),
+            "subjects": subject_list,
+        }
+
     def _verify_teacher_session_access(
         self,
         db: Session,
@@ -855,7 +1084,7 @@ class AttendanceService:
 
         for st in student_models:
             existing = attendance_by_student.get(st.id)
-            current_status = existing.status if existing else "HADIR"
+            current_status = existing.status if existing else "ALPA"
             current_notes = existing.notes if existing else ""
 
             if current_status in recap:
@@ -1046,6 +1275,173 @@ class AttendanceService:
         )
         return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
+    def _extract_main_face_with_spoof(self, DeepFace, img_path: str) -> Dict[str, Any]:
+        """Ekstrak wajah utama beserta skor anti-spoofing (MiniFASNet)."""
+        extract_res = None
+        try:
+            extract_res = DeepFace.extract_faces(
+                img_path=img_path,
+                detector_backend="yunet",
+                anti_spoofing=True,
+                enforce_detection=False,
+            )
+        except Exception:
+            extract_res = DeepFace.extract_faces(
+                img_path=img_path,
+                detector_backend="opencv",
+                anti_spoofing=True,
+                enforce_detection=False,
+            )
+
+        if not extract_res or not isinstance(extract_res, list):
+            raise ValueError(
+                "Wajah tidak terdeteksi oleh kamera. Hadapkan wajah Anda secara langsung ke kamera dengan pencahayaan memadai."
+            )
+
+        valid_detected = [
+            f
+            for f in extract_res
+            if isinstance(f, dict)
+            and int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0) > 10
+            and int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0) > 10
+        ]
+        if not valid_detected:
+            raise ValueError(
+                "Wajah tidak terdeteksi dengan jelas di kamera. Pastikan wajah tidak tertutup masker atau bayangan gelap."
+            )
+
+        return max(
+            valid_detected,
+            key=lambda f: (
+                int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0)
+                * int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0)
+            ),
+        )
+
+    def _detect_screen_bezel_spoof(self, img_path: str, facial_area: Dict[str, Any]) -> bool:
+        """Deteksi bingkai layar HP/tablet persegi panjang yang membungkus wajah."""
+        try:
+            import cv2
+            import numpy as np
+
+            img = cv2.imread(img_path)
+            if img is None:
+                return False
+
+            fx = int(facial_area.get("x", facial_area.get("left", 0)) or 0)
+            fy = int(facial_area.get("y", facial_area.get("top", 0)) or 0)
+            fw = int(facial_area.get("w", facial_area.get("width", 0)) or 0)
+            fh = int(facial_area.get("h", facial_area.get("height", 0)) or 0)
+            face_area = max(1, fw * fh)
+            cx, cy = fx + fw / 2.0, fy + fh / 2.0
+
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+            edges = cv2.Canny(blurred, 50, 150)
+            kernel = np.ones((3, 3), np.uint8)
+            edges = cv2.dilate(edges, kernel, iterations=1)
+
+            contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            img_area = img.shape[0] * img.shape[1]
+
+            for cnt in contours:
+                area = cv2.contourArea(cnt)
+                if area < face_area * 1.4 or area > img_area * 0.92:
+                    continue
+                peri = cv2.arcLength(cnt, True)
+                approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
+                if len(approx) != 4 or not cv2.isContourConvex(approx):
+                    continue
+                rx, ry, rw, rh = cv2.boundingRect(approx)
+                rect_area = max(1, rw * rh)
+                rectangularity = area / float(rect_area)
+                # Bingkai persegi panjang tegas membungkus titik tengah wajah
+                if (
+                    rectangularity >= 0.88
+                    and rx < cx < rx + rw
+                    and ry < cy < ry + rh
+                    and rw >= fw * 1.15
+                    and rh >= fh * 1.15
+                ):
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def _verify_active_liveness(
+        self,
+        DeepFace,
+        path1: str,
+        det1: Dict[str, Any],
+        path2: str,
+        det2: Dict[str, Any],
+        challenge: Optional[str] = None,
+    ) -> None:
+        """Pastikan Frame 1 dan Frame 2 berasal dari wajah 3D hidup yang sama (bukan foto statis/layar HP)."""
+        import cv2
+        import numpy as np
+
+        if det2.get("is_real") is False:
+            s2 = float(det2.get("antispoof_score") or 0.0)
+            raise ValueError(
+                f"Presensi ditolak! Foto tantangan terdeteksi palsu/layar HP (Anti-Spoofing FAKE: {s2:.2f})."
+            )
+
+        # Pastikan kedua frame adalah orang yang sama
+        same_person = DeepFace.verify(
+            img1_path=path1,
+            img2_path=path2,
+            model_name="Facenet",
+            detector_backend="yunet",
+            enforce_detection=False,
+        )
+        if not same_person.get("verified", False):
+            raise ValueError(
+                "Verifikasi liveness gagal: wajah pada foto pertama dan foto tantangan tidak cocok."
+            )
+
+        # Bandingkan crop wajah yang dinormalisasi untuk mendeteksi foto statis
+        face1 = det1.get("face")
+        face2 = det2.get("face")
+        mean_diff = 10.0
+        if isinstance(face1, np.ndarray) and isinstance(face2, np.ndarray) and face1.size > 0 and face2.size > 0:
+            f1_u8 = (face1 * 255).astype(np.uint8) if face1.max() <= 1.0 else face1.astype(np.uint8)
+            f2_u8 = (face2 * 255).astype(np.uint8) if face2.max() <= 1.0 else face2.astype(np.uint8)
+            g1 = cv2.resize(cv2.cvtColor(f1_u8, cv2.COLOR_RGB2GRAY) if f1_u8.ndim == 3 else f1_u8, (128, 128))
+            g2 = cv2.resize(cv2.cvtColor(f2_u8, cv2.COLOR_RGB2GRAY) if f2_u8.ndim == 3 else f2_u8, (128, 128))
+            # Normalisasi pencahayaan (z-score) agar perbedaan kecerahan layar tidak menipu
+            g1_n = (g1.astype(np.float32) - g1.mean()) / (g1.std() + 1e-5)
+            g2_n = (g2.astype(np.float32) - g2.mean()) / (g2.std() + 1e-5)
+            mean_diff = float(np.mean(np.abs(g1_n - g2_n)))
+
+        fa1 = det1.get("facial_area") or {}
+        fa2 = det2.get("facial_area") or {}
+        le1, re1, n1 = fa1.get("left_eye"), fa1.get("right_eye"), fa1.get("nose")
+        le2, re2, n2 = fa2.get("left_eye"), fa2.get("right_eye"), fa2.get("nose")
+
+        yaw_delta = None
+        if le1 and re1 and n1 and le2 and re2 and n2:
+            eye_dx1 = max(1.0, abs(float(re1[0]) - float(le1[0])))
+            eye_dx2 = max(1.0, abs(float(re2[0]) - float(le2[0])))
+            yaw1 = (float(n1[0]) - min(float(le1[0]), float(re1[0]))) / eye_dx1
+            yaw2 = (float(n2[0]) - min(float(le2[0]), float(re2[0]))) / eye_dx2
+            yaw_delta = abs(yaw2 - yaw1)
+
+        chal = (challenge or "").upper()
+        if chal in ("TOLEH_KIRI", "TOLEH_KANAN"):
+            # Foto datar 2D dari HP tidak bisa mengubah rasio yaw 3D (hidung vs kedua mata)
+            if yaw_delta is not None and yaw_delta < 0.055 and mean_diff < 0.45:
+                raise ValueError(
+                    "Liveness gagal! Tidak terdeteksi gerakan menoleh 3D yang valid (terindikasi foto/layar HP statis). "
+                    "Silakan hadapkan wajah asli Anda dan tolehkan kepala sedikit sesuai instruksi."
+                )
+        else:
+            if mean_diff < 0.22 and (yaw_delta is None or yaw_delta < 0.04):
+                raise ValueError(
+                    "Liveness gagal! Ekspresi/gerakan wajah tidak berubah antar foto (terindikasi foto statis / layar HP). "
+                    "Silakan ikuti instruksi tantangan dengan wajah asli Anda."
+                )
+
     def scan_student_attendance(
         self,
         db: Session,
@@ -1065,10 +1461,17 @@ class AttendanceService:
                 f"Scan presensi ditolak: Tanggal {payload.date} adalah hari libur ({holiday_info['reason']})."
             )
 
+        user_roles_lower = [str(r).lower() for r in (user_payload.get("roles") or [])] if user_payload else []
+        active_role_lower = str(user_payload.get("active_role") or "").lower() if user_payload else ""
         is_student_user = (
-            user_payload.get("user_type") == "student"
-            or "student" in [str(r).lower() for r in user_payload.get("roles", [])]
-        ) if user_payload else False
+            (
+                user_payload.get("user_type") in ("student", "siswa")
+                or active_role_lower in ("student", "siswa")
+                or any(r in ("student", "siswa") for r in user_roles_lower)
+            )
+            if user_payload
+            else False
+        )
 
         student = None
         teacher_id = payload.id_teacher
@@ -1117,7 +1520,7 @@ class AttendanceService:
                 id_school_information=payload.id_school_information,
                 day=holiday_info["day_name"],
                 id_class=payload.id_class,
-                user_payload=None,
+                user_payload={"roles": ["admin"]},
             )
             matched_slot = next(
                 (
@@ -1132,8 +1535,26 @@ class AttendanceService:
                 raise ValueError(
                     f"Sesi KBM {payload.subject_name or ''} {payload.jp or ''} tidak terjadwal untuk kelas ini pada hari {holiday_info['day_name']}."
                 )
+
+            # Validasi status pembukaan sesi & token barcode
+            session_obj = self._get_attendance_session_record(
+                db,
+                id_school_information=payload.id_school_information,
+                id_class=payload.id_class,
+                date_str=payload.date,
+                jp=payload.jp,
+                subject_name=payload.subject_name,
+            )
+            if not session_obj or session_obj.status == "BELUM_DIBUKA":
+                raise ValueError("Presensi sesi ini belum dibuka oleh guru.")
+            if session_obj.status == "DITUTUP":
+                raise ValueError("Presensi sesi ini sudah ditutup oleh guru. Barcode tidak dapat digunakan.")
+            if not payload.session_token or payload.session_token != session_obj.session_token:
+                raise ValueError(
+                    "Barcode sudah tidak berlaku karena guru telah membuka kembali sesi presensi. Silakan scan barcode terbaru."
+                )
             if not teacher_id:
-                teacher_id = matched_slot.get("id_employee")
+                teacher_id = matched_slot.get("teacher_id") or matched_slot.get("id_employee")
             if not teacher_name:
                 teacher_name = matched_slot.get("teacher_name")
         else:
@@ -1242,60 +1663,41 @@ class AttendanceService:
                     f"File foto profil siswa {student_name} tidak tersedia di penyimpanan ({upload_rec.file_url})."
                 )
 
+            if is_student_user and not payload.liveness_image_base64:
+                raise ValueError(
+                    "Verifikasi liveness 2-langkah diperlukan. Silakan ambil foto utama dan foto tantangan gerakan."
+                )
+
             b64_data = payload.face_image_base64
             if "," in b64_data:
                 b64_data = b64_data.split(",", 1)[1]
 
             tmp_path = None
+            liveness_path = None
             try:
                 img_bytes = base64.b64decode(b64_data)
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
                     tmp.write(img_bytes)
                     tmp_path = tmp.name
 
+                if payload.liveness_image_base64:
+                    b64_live = payload.liveness_image_base64
+                    if "," in b64_live:
+                        b64_live = b64_live.split(",", 1)[1]
+                    live_bytes = base64.b64decode(b64_live)
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp_l:
+                        tmp_l.write(live_bytes)
+                        liveness_path = tmp_l.name
+
+                # Pastikan folder weights DeepFace ada sebelum import
+                # (deepface 0.0.x crash dengan PermissionError jika folder belum ada)
+                _deepface_weights = os.path.join(os.path.expanduser("~"), ".deepface", "weights")
+                os.makedirs(_deepface_weights, exist_ok=True)
+
                 from deepface import DeepFace
 
                 # Langkah A: Deteksi Anti-Spoofing (MiniFASNet via DeepFace)
-                extract_res = None
-                try:
-                    extract_res = DeepFace.extract_faces(
-                        img_path=tmp_path,
-                        detector_backend="yunet",
-                        anti_spoofing=True,
-                        enforce_detection=False,
-                    )
-                except Exception:
-                    extract_res = DeepFace.extract_faces(
-                        img_path=tmp_path,
-                        detector_backend="opencv",
-                        anti_spoofing=True,
-                        enforce_detection=False,
-                    )
-
-                if not extract_res or not isinstance(extract_res, list):
-                    raise ValueError(
-                        "Wajah tidak terdeteksi oleh kamera. Hadapkan wajah Anda secara langsung ke kamera dengan pencahayaan memadai."
-                    )
-
-                valid_detected = [
-                    f
-                    for f in extract_res
-                    if isinstance(f, dict)
-                    and int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0) > 10
-                    and int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0) > 10
-                ]
-                if not valid_detected:
-                    raise ValueError(
-                        "Wajah tidak terdeteksi dengan jelas di kamera. Pastikan wajah tidak tertutup masker atau bayangan gelap."
-                    )
-
-                main_detected = max(
-                    valid_detected,
-                    key=lambda f: (
-                        int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0)
-                        * int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0)
-                    ),
-                )
+                main_detected = self._extract_main_face_with_spoof(DeepFace, tmp_path)
 
                 is_real = main_detected.get("is_real")
                 score_val = main_detected.get("antispoof_score")
@@ -1307,6 +1709,30 @@ class AttendanceService:
                         "Dilarang menggunakan foto cetak, foto pada layar HP lain, atau manipulasi gambar. "
                         "Harap gunakan wajah asli Anda di depan kamera!"
                     )
+
+                # Langkah A2: Deteksi bingkai layar HP / kertas di sekitar wajah
+                if self._detect_screen_bezel_spoof(tmp_path, main_detected.get("facial_area") or {}):
+                    raise ValueError(
+                        "Presensi ditolak! Terdeteksi bingkai layar/perangkat lain di sekitar wajah. "
+                        "Harap gunakan wajah asli Anda secara langsung di depan kamera!"
+                    )
+
+                # Langkah A3: Active Liveness 2-Frame (Anti-Foto Statis / Layar HP)
+                if liveness_path:
+                    live_detected = self._extract_main_face_with_spoof(DeepFace, liveness_path)
+                    if self._detect_screen_bezel_spoof(liveness_path, live_detected.get("facial_area") or {}):
+                        raise ValueError(
+                            "Presensi ditolak! Terdeteksi bingkai layar/perangkat lain pada foto tantangan."
+                        )
+                    self._verify_active_liveness(
+                        DeepFace,
+                        tmp_path,
+                        main_detected,
+                        liveness_path,
+                        live_detected,
+                        payload.liveness_challenge,
+                    )
+
                 antispoof_verified = True
 
                 # Langkah B: Verifikasi Kemiripan Wajah (DeepFace Verify)
@@ -1330,11 +1756,12 @@ class AttendanceService:
                     f"Gagal memverifikasi wajah dengan DeepFace: {str(df_err)}"
                 )
             finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except Exception:
-                        pass
+                for p in (tmp_path, liveness_path):
+                    if p and os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
 
         # Simpan presensi siswa sebagai HADIR
         note_parts = ["Scan Barcode Guru" if is_student_user else "Scan Barcode"]
@@ -1380,4 +1807,102 @@ class AttendanceService:
             "geo_verified": geo_verified,
             "distance_meters": round(distance_meters, 1) if distance_meters is not None else None,
             "notes": " • ".join(note_parts),
+        }
+
+    def _ensure_session_table(self, db: Session) -> None:
+        try:
+            AttendanceSessionModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        except Exception:
+            pass
+
+    def _get_attendance_session_record(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        date_str: str,
+        jp: Optional[str] = None,
+        subject_name: Optional[str] = None,
+    ) -> Optional[AttendanceSessionModel]:
+        self._ensure_session_table(db)
+        parsed_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        query = db.query(AttendanceSessionModel).filter(
+            AttendanceSessionModel.id_school_information == id_school_information,
+            AttendanceSessionModel.id_class == id_class,
+            AttendanceSessionModel.date == parsed_date,
+        )
+        if jp is not None and str(jp).strip() != "":
+            query = query.filter(AttendanceSessionModel.jp == str(jp))
+        if subject_name:
+            query = query.filter(AttendanceSessionModel.subject_name == subject_name)
+        return query.first()
+
+    def get_attendance_session_status(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        date_str: str,
+        jp: Optional[str] = None,
+        subject_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        session_obj = self._get_attendance_session_record(
+            db, id_school_information, id_class, date_str, jp, subject_name
+        )
+        if not session_obj:
+            return {
+                "status": "BELUM_DIBUKA",
+                "session_token": None,
+            }
+        return {
+            "status": session_obj.status,
+            "session_token": session_obj.session_token if session_obj.status == "DIBUKA" else None,
+        }
+
+    def update_attendance_session_status(
+        self,
+        db: Session,
+        payload: AttendanceSessionActionDto,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self._ensure_session_table(db)
+        action = (payload.action or "").strip().upper()
+        if action not in ("OPEN", "CLOSE"):
+            raise ValueError("Action harus bernilai 'OPEN' atau 'CLOSE'.")
+
+        session_obj = self._get_attendance_session_record(
+            db,
+            id_school_information=payload.id_school_information,
+            id_class=payload.id_class,
+            date_str=payload.date,
+            jp=payload.jp,
+            subject_name=payload.subject_name,
+        )
+        parsed_date = datetime.strptime(payload.date, "%Y-%m-%d").date()
+        user_id = user_payload.get("user_id") if user_payload else None
+
+        if not session_obj:
+            session_obj = AttendanceSessionModel(
+                id_school_information=payload.id_school_information,
+                id_class=payload.id_class,
+                date=parsed_date,
+                jp=str(payload.jp) if payload.jp is not None else None,
+                subject_name=payload.subject_name,
+                status="BELUM_DIBUKA",
+            )
+            db.add(session_obj)
+
+        if action == "OPEN":
+            session_obj.status = "DIBUKA"
+            # Selalu buat token baru agar barcode lama tidak dapat dipakai lagi
+            session_obj.session_token = str(uuid.uuid4())
+            session_obj.opened_by = user_id
+        else:
+            session_obj.status = "DITUTUP"
+
+        db.commit()
+        db.refresh(session_obj)
+        return {
+            "status": session_obj.status,
+            "session_token": session_obj.session_token if session_obj.status == "DIBUKA" else None,
         }

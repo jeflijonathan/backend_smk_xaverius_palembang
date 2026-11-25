@@ -1,5 +1,5 @@
-from typing import Optional, List
-from pydantic import BaseModel, Field
+from typing import Optional, List, Union
+from pydantic import BaseModel, Field, field_validator
 
 
 class StudentAttendanceItemDto(BaseModel):
@@ -49,6 +49,32 @@ class ScanAttendanceDto(BaseModel):
     jp: Optional[str] = None
     time_range: Optional[str] = None
     barcode_value: Optional[str] = Field(default=None, description="NIS, NISN, atau ID Siswa dari Barcode/QR")
+    session_token: Optional[str] = None
     face_image_base64: Optional[str] = None
+    liveness_image_base64: Optional[str] = None
+    liveness_challenge: Optional[str] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+
+    @field_validator("jp", mode="before")
+    @classmethod
+    def coerce_jp_to_str(cls, v: Union[str, int, None]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v)
+
+
+class AttendanceSessionActionDto(BaseModel):
+    id_school_information: str
+    id_class: str
+    date: str
+    jp: Optional[str] = None
+    subject_name: Optional[str] = None
+    action: str = Field(description="OPEN atau CLOSE")
+
+    @field_validator("jp", mode="before")
+    @classmethod
+    def coerce_jp_to_str(cls, v: Union[str, int, None]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v)

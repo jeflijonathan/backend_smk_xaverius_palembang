@@ -1,0 +1,15 @@
+services:
+  face-service:
+    build: .
+    container_name: smk_xaverius_face_service
+    ports:
+      - "8001:8000"
+    volumes:
+      - .:/app
+      - deepface_weights:/root/.deepface
+    environment:
+      - TF_CPP_MIN_LOG_LEVEL=2
+      - TF_ENABLE_ONEDNN_OPTS=0
+
+volumes:
+  deepface_weights:

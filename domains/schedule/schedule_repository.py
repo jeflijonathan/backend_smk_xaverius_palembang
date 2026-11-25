@@ -8,6 +8,7 @@ from domains.schedule.schedule_model import (
     SchoolRosterModel,
     SchoolMatrixScheduleModel,
     TeacherScheduleRequestModel,
+    ScheduleClassExtraModel,
 )
 
 
@@ -77,6 +78,25 @@ class TeacherScheduleRequestRepository(BaseMySQLService[TeacherScheduleRequestMo
     def find_by_school_information(self, db: Session, id_school_information: str) -> List[TeacherScheduleRequestModel]:
         filter_data = {"query": {"id_school_information": id_school_information}}
         return self.find(db, filter_data)
+
+
+class ScheduleClassExtraRepository(BaseMySQLService[ScheduleClassExtraModel]):
+    def __init__(self):
+        super().__init__(ScheduleClassExtraModel)
+
+    def find_all(self, db: Session, where: Dict[str, Any] = None) -> List[ScheduleClassExtraModel]:
+        filter_data = {"query": where or {}}
+        return self.find(db, filter_data)
+
+    def find_by_school_information(self, db: Session, id_school_information: str) -> List[ScheduleClassExtraModel]:
+        filter_data = {"query": {"id_school_information": id_school_information}}
+        return self.find(db, filter_data)
+
+    def delete_by_school_information(self, db: Session, id_school_information: str):
+        return db.query(ScheduleClassExtraModel).filter(
+            ScheduleClassExtraModel.id_school_information == id_school_information
+        ).delete(synchronize_session=False)
+
 
 
 

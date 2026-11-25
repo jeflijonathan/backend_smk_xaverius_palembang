@@ -43,3 +43,4 @@ import domains.academicCalendar.academic_calendar_model
 import domains.classes.class_model
 import domains.classroom.classroom_model
 import domains.schedule.schedule_model
+import domains.attendance.attendance_model

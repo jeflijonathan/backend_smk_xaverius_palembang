@@ -196,11 +196,13 @@ class TeachingService:
                 (item for item in groups if item["id_teacher"] == teacher.id), None
             )
             if group is None:
+                user_roles = [r.name.lower() for r in teacher.user.roles] if teacher.user and getattr(teacher.user, 'roles', None) else []
                 group = {
                     "id_teacher": teacher.id,
                     "niy": teacher.niy,
                     "first_name": teacher.first_name,
                     "last_name": teacher.last_name,
+                    "roles": user_roles,
                     "total_subjects": 0,
                     "total_classes": 0,
                     "subjects": [],

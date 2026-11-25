@@ -131,6 +131,20 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
             ).first()
             if existing_email:
                 raise ValueError(f"Email '{profile_data['email']}' sudah digunakan")
+
+            if detail_data:
+                for k, v in list(detail_data.items()):
+                    if isinstance(v, str) and not v.strip():
+                        detail_data[k] = None
+
+                phone_val = detail_data.get("phone_number")
+                if phone_val and str(phone_val).strip():
+                    phone_clean = str(phone_val).strip()
+                    existing_phone = db.query(EmployeeDetailModel).filter(
+                        EmployeeDetailModel.phone_number == phone_clean
+                    ).first()
+                    if existing_phone:
+                        raise ValueError(f"Nomor telepon '{phone_clean}' sudah digunakan oleh pegawai lain")
             
             # Buat UserModel terlebih dahulu
             new_user = UserModel(**user_data)
@@ -324,6 +338,20 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                 db.add(user)
             
             if detail_data:
+                for k, v in list(detail_data.items()):
+                    if isinstance(v, str) and not v.strip():
+                        detail_data[k] = None
+
+                phone_val = detail_data.get("phone_number")
+                if phone_val and str(phone_val).strip():
+                    phone_clean = str(phone_val).strip()
+                    existing_phone = db.query(EmployeeDetailModel).filter(
+                        EmployeeDetailModel.phone_number == phone_clean,
+                        EmployeeDetailModel.employee_id != employee_id
+                    ).first()
+                    if existing_phone:
+                        raise ValueError(f"Nomor telepon '{phone_clean}' sudah digunakan oleh pegawai lain")
+
                 detail = employee.detail or db.query(EmployeeDetailModel).filter(EmployeeDetailModel.employee_id == employee_id).first()
                 if detail:
                     for k, v in detail_data.items():

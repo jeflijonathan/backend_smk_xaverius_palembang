@@ -1,0 +1,1383 @@
+import json
+import calendar as py_calendar
+import re
+import math
+import base64
+import os
+import tempfile
+from typing import Dict, Any, List, Optional, Set, Tuple
+from datetime import datetime, date as date_type, timedelta
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+from domains.attendance.attendance_repository import AttendanceRepository
+from domains.attendance.attendance_model import StudentAttendanceModel, AttendanceSettingModel
+from domains.attendance.dto.attendance_dto import (
+    BatchStudentAttendanceCreateDto,
+    AttendanceSettingUpdateDto,
+    ScanAttendanceDto,
+)
+from domains.schedule.schedule_model import SchoolMatrixScheduleModel
+from domains.classes.class_model import ClassModel, class_student_association
+from domains.student.student_model import StudentModel
+from domains.uploadFile.upload_file_model import UploadFileModel
+from domains.employee.employee_model import EmployeeModel
+from domains.schoolInformation.school_information_model import SchoolInformationModel
+from domains.academicCalendar.academic_calendar_model import AcademicCalendarModel
+
+DAY_NAMES_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+ADMIN_BYPASS_ROLES = {"admin", "superadmin", "kurikulum", "kepala_sekolah", "tu"}
+
+
+class AttendanceService:
+    def __init__(self):
+        self.repository = AttendanceRepository()
+
+    def is_admin_role(self, user_payload: Optional[Dict[str, Any]]) -> bool:
+        # Presensi selalu difilter berdasarkan MK & kelas yang diampu guru pada jadwal resmi.
+        return False
+
+    def get_employee_by_user(
+        self, db: Session, user_payload: Optional[Dict[str, Any]]
+    ) -> Optional[EmployeeModel]:
+        if not user_payload:
+            return None
+        user_id = user_payload.get("sub")
+        if not user_id:
+            return None
+        return (
+            db.query(EmployeeModel)
+            .filter(EmployeeModel.user_id == user_id, EmployeeModel.deleted_at.is_(None))
+            .first()
+        )
+
+    def check_schedule_approval(
+        self, db: Session, id_school_information: str
+    ) -> Dict[str, Any]:
+        """Cek apakah jadwal pada periode school_information telah disahkan oleh Kepala Sekolah."""
+        matrix_record = (
+            db.query(SchoolMatrixScheduleModel)
+            .filter(
+                SchoolMatrixScheduleModel.id_school_information == id_school_information,
+                SchoolMatrixScheduleModel.status == True,
+            )
+            .first()
+        )
+
+        if not matrix_record or not matrix_record.approval_data:
+            return {
+                "is_approved": False,
+                "approval_data": None,
+                "message": "Jadwal Pelajaran belum dibuat atau belum diajukan pengesahan.",
+            }
+
+        try:
+            approval_dict = (
+                json.loads(matrix_record.approval_data)
+                if isinstance(matrix_record.approval_data, str)
+                else matrix_record.approval_data
+            )
+        except Exception:
+            approval_dict = {}
+
+        is_approved = bool(approval_dict.get("isApproved", False))
+        return {
+            "is_approved": is_approved,
+            "approval_data": approval_dict,
+            "message": (
+                "Jadwal resmi telah disahkan oleh Kepala Sekolah."
+                if is_approved
+                else "Jadwal Pelajaran belum disahkan/dikonfirmasi oleh Kepala Sekolah. Presensi dikunci."
+            ),
+        }
+
+    def check_holiday(
+        self, db: Session, id_school_information: str, date_str: str
+    ) -> Dict[str, Any]:
+        """Cek apakah tanggal tertentu adalah hari libur menurut Kalender Akademik & hari kerja sekolah."""
+        try:
+            date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            date_obj = datetime.now().date()
+
+        weekday = date_obj.weekday()  # 0=Senin .. 5=Sabtu, 6=Minggu
+        day_name = DAY_NAMES_ID[weekday]
+
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+        work_days = school_info.work_days if school_info else 5
+
+        # Cari kalender akademik terkait periode ini
+        cal_record = (
+            db.query(AcademicCalendarModel)
+            .filter(AcademicCalendarModel.id_school_information == id_school_information)
+            .first()
+        )
+        if not cal_record and school_info and school_info.periode:
+            # Fallback cari berdasarkan tahun ajaran di periode (misal "TP 2026/2027" -> "2026/2027")
+            import re
+            m = re.search(r"(\d{4}[/-]\d{4})", school_info.periode)
+            if m:
+                yr = m.group(1)
+                cal_record = (
+                    db.query(AcademicCalendarModel)
+                    .filter(
+                        AcademicCalendarModel.academic_year.in_(
+                            [yr, yr.replace("/", "-"), yr.replace("-", "/")]
+                        )
+                    )
+                    .first()
+                )
+
+        if cal_record and cal_record.calendar_data:
+            try:
+                cal_json = (
+                    json.loads(cal_record.calendar_data)
+                    if isinstance(cal_record.calendar_data, str)
+                    else cal_record.calendar_data
+                )
+                for sem in cal_json.get("semesters", []):
+                    for month in sem.get("months", []):
+                        if (
+                            month.get("year") == date_obj.year
+                            and month.get("month_number") == date_obj.month
+                        ):
+                            cell = month.get("cells", {}).get(str(date_obj.day))
+                            if cell and cell.get("valid"):
+                                is_effective = cell.get("is_effective", True)
+                                if not is_effective:
+                                    note = (
+                                        cell.get("note")
+                                        or cell.get("label")
+                                        or "Hari Libur (Kalender Akademik)"
+                                    )
+                                    return {
+                                        "is_holiday": True,
+                                        "reason": note,
+                                        "day_name": day_name,
+                                        "source": "academic_calendar",
+                                        "cell_type": cell.get("type", ""),
+                                    }
+                                return {
+                                    "is_holiday": False,
+                                    "reason": cell.get("note") or "Hari Efektif Belajar",
+                                    "day_name": day_name,
+                                    "source": "academic_calendar",
+                                    "cell_type": cell.get("type", "effective_day"),
+                                }
+            except Exception:
+                pass
+
+        # Fallback berdasarkan hari kerja sekolah
+        if weekday == 6:
+            return {
+                "is_holiday": True,
+                "reason": "Hari Minggu (Libur Akhir Pekan)",
+                "day_name": day_name,
+                "source": "work_days",
+            }
+        if weekday == 5 and work_days == 5:
+            return {
+                "is_holiday": True,
+                "reason": "Hari Sabtu (Libur Sistem 5 Hari Kerja)",
+                "day_name": day_name,
+                "source": "work_days",
+            }
+
+        return {
+            "is_holiday": False,
+            "reason": "Hari Efektif Belajar",
+            "day_name": day_name,
+            "source": "default",
+        }
+
+    def _parse_matrix_schedule(self, db: Session, id_school_information: str) -> Dict[str, Any]:
+        matrix_record = (
+            db.query(SchoolMatrixScheduleModel)
+            .filter(
+                SchoolMatrixScheduleModel.id_school_information == id_school_information,
+                SchoolMatrixScheduleModel.status == True,
+            )
+            .first()
+        )
+        if not matrix_record or not matrix_record.matrix_data:
+            return {"rows": [], "teachers": [], "classes": [], "class_map": {}, "teacher_map": {}}
+
+        try:
+            rows_data = (
+                json.loads(matrix_record.matrix_data)
+                if isinstance(matrix_record.matrix_data, str)
+                else matrix_record.matrix_data
+            )
+            teachers_data = (
+                json.loads(matrix_record.teachers_data)
+                if matrix_record.teachers_data and isinstance(matrix_record.teachers_data, str)
+                else (matrix_record.teachers_data or [])
+            )
+            classes_data = (
+                json.loads(matrix_record.classes_data)
+                if matrix_record.classes_data and isinstance(matrix_record.classes_data, str)
+                else (matrix_record.classes_data or [])
+            )
+        except Exception:
+            return {"rows": [], "teachers": [], "classes": [], "class_map": {}, "teacher_map": {}}
+
+        teacher_map: Dict[int, Dict[str, Any]] = {}
+        for t in teachers_data:
+            code = t.get("code")
+            if code is not None:
+                teacher_map[code] = t
+
+        class_map: Dict[str, str] = {}
+        for c in classes_data:
+            c_name = c.get("name")
+            c_id = c.get("id")
+            if c_name and c_id:
+                class_map[c_name.strip()] = c_id
+
+        db_classes = db.query(ClassModel).filter(ClassModel.deleted_at.is_(None)).all()
+        for c in db_classes:
+            if c.name:
+                class_map[c.name.strip()] = c.id_class
+
+        return {
+            "rows": rows_data,
+            "teachers": teachers_data,
+            "classes": classes_data,
+            "class_map": class_map,
+            "teacher_map": teacher_map,
+        }
+
+    def _get_matching_teacher_codes(
+        self, employee: Optional[EmployeeModel], teachers_data: List[Dict[str, Any]]
+    ) -> Set[int]:
+        if not employee:
+            return set()
+        codes: Set[int] = set()
+        emp_id = str(employee.id)
+        emp_niy = str(employee.niy or "").strip()
+        emp_base_name = f"{employee.first_name} {employee.last_name or ''}".strip().lower()
+        emp_fmt_name = (employee.formatted_name or "").strip().lower()
+
+        for t in teachers_data:
+            code = t.get("code")
+            if code is None:
+                continue
+            t_id = str(t.get("teacherId") or t.get("id") or "")
+            t_niy = str(t.get("niy") or "").strip()
+            t_name = str(t.get("name") or "").strip().lower()
+
+            if t_id:
+                if t_id == emp_id:
+                    codes.add(code)
+            elif emp_niy and t_niy:
+                if t_niy == emp_niy:
+                    codes.add(code)
+            elif t_name and (t_name == emp_fmt_name or (emp_base_name and t_name == emp_base_name)):
+                codes.add(code)
+
+        return codes
+
+    def get_teaching_slots(
+        self,
+        db: Session,
+        id_school_information: str,
+        day: Optional[str] = None,
+        class_name: Optional[str] = None,
+        id_class: Optional[str] = None,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Ambil slot jadwal KBM resmi dari matriks jadwal yang sudah disahkan (terfilter MK guru jika bukan admin)."""
+        approval_check = self.check_schedule_approval(db, id_school_information)
+        if not approval_check["is_approved"]:
+            return []
+
+        parsed = self._parse_matrix_schedule(db, id_school_information)
+        rows_data = parsed["rows"]
+        teacher_map = parsed["teacher_map"]
+        class_map = parsed["class_map"]
+
+        is_admin = self.is_admin_role(user_payload)
+        allowed_codes: Optional[Set[int]] = None
+        if not is_admin:
+            employee = self.get_employee_by_user(db, user_payload)
+            allowed_codes = self._get_matching_teacher_codes(employee, parsed["teachers"])
+
+        slots = []
+        for r in rows_data:
+            row_day = r.get("day", "")
+            if day and row_day.lower() != day.lower():
+                continue
+
+            if r.get("specialActivity"):
+                continue
+
+            jp = r.get("jp", "")
+            time_range = r.get("timeRange", "")
+            class_cells = r.get("classCells", {})
+
+            for cls_key, cell in class_cells.items():
+                if class_name and cls_key.strip().lower() != class_name.strip().lower():
+                    continue
+
+                resolved_class_id = class_map.get(cls_key.strip())
+                if id_class and resolved_class_id != id_class:
+                    continue
+
+                t_code = cell.get("teacherCode")
+                if not t_code:
+                    continue
+
+                if allowed_codes is not None and t_code not in allowed_codes:
+                    continue
+
+                t_info = teacher_map.get(t_code, {})
+                t_id = t_info.get("teacherId") or t_info.get("id")
+                t_name = cell.get("teacherName") or t_info.get("name", f"Guru #{t_code}")
+                sub_name = cell.get("subjectName") or t_info.get("subjectName", "Mata Pelajaran")
+
+                slots.append({
+                    "day": row_day,
+                    "jp": jp,
+                    "time_range": time_range,
+                    "class_name": cls_key,
+                    "id_class": resolved_class_id,
+                    "teacher_code": t_code,
+                    "teacher_id": t_id,
+                    "teacher_name": t_name,
+                    "subject_name": sub_name,
+                    "notes": cell.get("notes", ""),
+                })
+
+        return slots
+
+    def get_teacher_session_options(
+        self,
+        db: Session,
+        id_school_information: str,
+        date_str: str,
+        id_class: Optional[str] = None,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Ambil opsi kelas yang diampu guru, status kalender akademik (libur/efektif), dan daftar pertemuan (slot) pada tanggal tersebut."""
+        approval_check = self.check_schedule_approval(db, id_school_information)
+        is_admin = self.is_admin_role(user_payload)
+        employee = self.get_employee_by_user(db, user_payload)
+
+        holiday_info = self.check_holiday(db, id_school_information, date_str)
+        day_name = holiday_info["day_name"]
+
+        if not approval_check["is_approved"]:
+            return {
+                "is_approved": False,
+                "approval_data": approval_check.get("approval_data"),
+                "message": approval_check["message"],
+                "is_holiday": holiday_info["is_holiday"],
+                "holiday_reason": holiday_info["reason"],
+                "day_name": day_name,
+                "is_admin_view": is_admin,
+                "classes": [],
+                "slots": [],
+                "class_weekly_slots": [],
+            }
+
+        # Ambil seluruh slot mingguan yang boleh diakses user (sudah terfilter MK guru jika bukan admin)
+        all_accessible_slots = self.get_teaching_slots(
+            db,
+            id_school_information=id_school_information,
+            user_payload=user_payload,
+        )
+
+        # Agregasi daftar kelas yang diampu guru
+        classes_dict: Dict[str, Dict[str, Any]] = {}
+        for s in all_accessible_slots:
+            cid = s.get("id_class")
+            cname = s.get("class_name")
+            if not cid:
+                continue
+            if cid not in classes_dict:
+                classes_dict[cid] = {
+                    "id_class": cid,
+                    "name": cname,
+                    "subjects": [],
+                    "days": [],
+                }
+            if s["subject_name"] and s["subject_name"] not in classes_dict[cid]["subjects"]:
+                classes_dict[cid]["subjects"].append(s["subject_name"])
+            if s["day"] and s["day"] not in classes_dict[cid]["days"]:
+                classes_dict[cid]["days"].append(s["day"])
+
+        accessible_classes = sorted(classes_dict.values(), key=lambda x: x["name"])
+
+        # Tentukan id_class aktif
+        effective_class_id = id_class
+        if effective_class_id and effective_class_id not in classes_dict and not is_admin:
+            effective_class_id = accessible_classes[0]["id_class"] if accessible_classes else None
+        elif not effective_class_id and accessible_classes:
+            effective_class_id = accessible_classes[0]["id_class"]
+
+        # Slot mingguan untuk kelas terpilih (petunjuk hari mengajar)
+        class_weekly_slots = [
+            s for s in all_accessible_slots if s.get("id_class") == effective_class_id
+        ] if effective_class_id else []
+
+        # Jika hari libur menurut kalender akademik -> JANGAN tampilkan slot pertemuan untuk pembukaan kehadiran!
+        if holiday_info["is_holiday"]:
+            return {
+                "is_approved": True,
+                "approval_data": approval_check.get("approval_data"),
+                "message": f"Hari Libur: {holiday_info['reason']}",
+                "is_holiday": True,
+                "holiday_reason": holiday_info["reason"],
+                "day_name": day_name,
+                "is_admin_view": is_admin,
+                "teacher_name": employee.formatted_name if employee else None,
+                "classes": accessible_classes,
+                "selected_class_id": effective_class_id,
+                "slots": [],
+                "class_weekly_slots": class_weekly_slots,
+            }
+
+        # Filter slot untuk tanggal/hari terpilih dan kelas terpilih
+        day_slots = [
+            s
+            for s in class_weekly_slots
+            if s["day"].lower() == day_name.lower()
+        ]
+
+        # Cek apakah tiap slot sudah pernah dicatat presensinya pada tanggal tersebut
+        try:
+            date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            date_obj = datetime.now().date()
+
+        enriched_slots = []
+        for s in day_slots:
+            existing_count = (
+                db.query(StudentAttendanceModel)
+                .filter(
+                    StudentAttendanceModel.id_school_information == id_school_information,
+                    StudentAttendanceModel.id_class == effective_class_id,
+                    StudentAttendanceModel.date == date_obj,
+                    StudentAttendanceModel.jp == str(s["jp"]),
+                    StudentAttendanceModel.subject_name == s["subject_name"],
+                    StudentAttendanceModel.deleted_at.is_(None),
+                )
+                .count()
+            )
+            enriched_slots.append({
+                **s,
+                "is_recorded": existing_count > 0,
+                "recorded_count": existing_count,
+            })
+
+        return {
+            "is_approved": True,
+            "approval_data": approval_check.get("approval_data"),
+            "message": "Sesi KBM siap dibuka untuk pencatatan presensi.",
+            "is_holiday": False,
+            "holiday_reason": holiday_info["reason"],
+            "day_name": day_name,
+            "is_admin_view": is_admin,
+            "teacher_name": employee.formatted_name if employee else None,
+            "classes": accessible_classes,
+            "selected_class_id": effective_class_id,
+            "slots": enriched_slots,
+            "class_weekly_slots": class_weekly_slots,
+        }
+
+    def _get_effective_dates_for_year(
+        self, db: Session, id_school_information: str
+    ) -> Tuple[List[Tuple[date_type, str]], bool]:
+        """Ambil seluruh tanggal efektif belajar sepanjang tahun ajaran dari Kalender Akademik."""
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+        work_days = school_info.work_days if school_info else 5
+
+        cal_record = (
+            db.query(AcademicCalendarModel)
+            .filter(AcademicCalendarModel.id_school_information == id_school_information)
+            .first()
+        )
+        if not cal_record and school_info and school_info.periode:
+            m = re.search(r"(\d{4}[/-]\d{4})", school_info.periode)
+            if m:
+                yr = m.group(1)
+                cal_record = (
+                    db.query(AcademicCalendarModel)
+                    .filter(
+                        AcademicCalendarModel.academic_year.in_(
+                            [yr, yr.replace("/", "-"), yr.replace("-", "/")]
+                        )
+                    )
+                    .first()
+                )
+
+        effective_dates: List[Tuple[date_type, str]] = []
+        has_calendar = False
+
+        if cal_record and cal_record.calendar_data:
+            try:
+                cal_json = (
+                    json.loads(cal_record.calendar_data)
+                    if isinstance(cal_record.calendar_data, str)
+                    else cal_record.calendar_data
+                )
+                semesters = cal_json.get("semesters", [])
+                if semesters:
+                    has_calendar = True
+                    seen_dates: Set[date_type] = set()
+                    for sem in semesters:
+                        sem_name = sem.get("name") or sem.get("semester") or ""
+                        for month in sem.get("months", []):
+                            m_year = month.get("year")
+                            m_num = month.get("month_number")
+                            if not m_year or not m_num:
+                                continue
+                            _, max_days = py_calendar.monthrange(int(m_year), int(m_num))
+                            cells = month.get("cells", {})
+                            resolved_sem = sem_name or (
+                                "Semester Ganjil" if int(m_num) >= 7 else "Semester Genap"
+                            )
+                            for d in range(1, max_days + 1):
+                                cell = cells.get(str(d))
+                                if not cell or not cell.get("valid"):
+                                    continue
+                                if not cell.get("is_effective", True):
+                                    continue
+                                cur_d = date_type(int(m_year), int(m_num), d)
+                                if cur_d not in seen_dates:
+                                    seen_dates.add(cur_d)
+                                    effective_dates.append((cur_d, resolved_sem))
+            except Exception:
+                effective_dates = []
+                has_calendar = False
+
+        if not effective_dates:
+            # Fallback 1 tahun ajaran (Juli - Juni) berdasarkan periode atau tahun saat ini
+            start_year = datetime.now().year
+            if school_info and school_info.periode:
+                m = re.search(r"(\d{4})", school_info.periode)
+                if m:
+                    start_year = int(m.group(1))
+            cur = date_type(start_year, 7, 1)
+            end = date_type(start_year + 1, 6, 30)
+            max_wd = 6 if work_days == 6 else 5
+            while cur <= end:
+                if cur.weekday() < max_wd:
+                    sem_label = "Semester Ganjil" if cur.month >= 7 else "Semester Genap"
+                    effective_dates.append((cur, sem_label))
+                cur += timedelta(days=1)
+
+        effective_dates.sort(key=lambda x: x[0])
+        return effective_dates, has_calendar
+
+    def get_academic_year_meetings(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: Optional[str] = None,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Menghasilkan seluruh daftar pertemuan sepanjang Tahun Ajaran untuk kelas & MK yang diampu guru, dengan mengecualikan hari libur Kalender Akademik."""
+        approval_check = self.check_schedule_approval(db, id_school_information)
+        is_admin = self.is_admin_role(user_payload)
+        employee = self.get_employee_by_user(db, user_payload)
+
+        if not approval_check["is_approved"]:
+            return {
+                "is_approved": False,
+                "approval_data": approval_check.get("approval_data"),
+                "message": approval_check["message"],
+                "is_admin_view": is_admin,
+                "teacher_name": employee.formatted_name if employee else None,
+                "has_calendar": False,
+                "classes": [],
+                "selected_class_id": None,
+                "meetings": [],
+            }
+
+        all_accessible_slots = self.get_teaching_slots(
+            db,
+            id_school_information=id_school_information,
+            user_payload=user_payload,
+        )
+
+        classes_dict: Dict[str, Dict[str, Any]] = {}
+        for s in all_accessible_slots:
+            cid = s.get("id_class")
+            cname = s.get("class_name")
+            if not cid:
+                continue
+            if cid not in classes_dict:
+                classes_dict[cid] = {
+                    "id_class": cid,
+                    "name": cname,
+                    "subjects": [],
+                    "days": [],
+                }
+            if s["subject_name"] and s["subject_name"] not in classes_dict[cid]["subjects"]:
+                classes_dict[cid]["subjects"].append(s["subject_name"])
+            if s["day"] and s["day"] not in classes_dict[cid]["days"]:
+                classes_dict[cid]["days"].append(s["day"])
+
+        accessible_classes = sorted(classes_dict.values(), key=lambda x: x["name"])
+
+        effective_class_id = id_class
+        if effective_class_id and effective_class_id not in classes_dict and not is_admin:
+            effective_class_id = accessible_classes[0]["id_class"] if accessible_classes else None
+        elif not effective_class_id and accessible_classes:
+            effective_class_id = accessible_classes[0]["id_class"]
+
+        if not effective_class_id:
+            return {
+                "is_approved": True,
+                "approval_data": approval_check.get("approval_data"),
+                "message": "Tidak ada kelas yang diampu pada Tahun Pelajaran ini.",
+                "is_admin_view": is_admin,
+                "teacher_name": employee.formatted_name if employee else None,
+                "has_calendar": False,
+                "classes": accessible_classes,
+                "selected_class_id": None,
+                "meetings": [],
+            }
+
+        class_slots = [
+            s for s in all_accessible_slots if s.get("id_class") == effective_class_id
+        ]
+        slots_by_day: Dict[str, List[Dict[str, Any]]] = {}
+        for s in class_slots:
+            d_key = str(s.get("day", "")).strip().lower()
+            slots_by_day.setdefault(d_key, []).append(s)
+
+        # Sort slots within each day by JP
+        for d_key in slots_by_day:
+            slots_by_day[d_key].sort(
+                key=lambda x: int(x["jp"]) if str(x.get("jp", "")).isdigit() else 999
+            )
+
+        effective_dates, has_calendar = self._get_effective_dates_for_year(
+            db, id_school_information
+        )
+
+        # Hitung status presensi yang sudah tercatat sekaligus dalam 1 query
+        recorded_rows = (
+            db.query(
+                StudentAttendanceModel.date,
+                StudentAttendanceModel.jp,
+                StudentAttendanceModel.subject_name,
+                func.count(StudentAttendanceModel.id_student_attendance),
+            )
+            .filter(
+                StudentAttendanceModel.id_school_information == id_school_information,
+                StudentAttendanceModel.id_class == effective_class_id,
+                StudentAttendanceModel.deleted_at.is_(None),
+            )
+            .group_by(
+                StudentAttendanceModel.date,
+                StudentAttendanceModel.jp,
+                StudentAttendanceModel.subject_name,
+            )
+            .all()
+        )
+        recorded_map: Dict[Tuple[str, str, str], int] = {}
+        for r_date, r_jp, r_sub, r_cnt in recorded_rows:
+            if r_date:
+                key = (r_date.strftime("%Y-%m-%d"), str(r_jp or ""), str(r_sub or ""))
+                recorded_map[key] = int(r_cnt or 0)
+
+        meetings: List[Dict[str, Any]] = []
+        subject_counters: Dict[str, int] = {}
+
+        for d_obj, sem_name in effective_dates:
+            day_name = DAY_NAMES_ID[d_obj.weekday()]
+            day_slots = slots_by_day.get(day_name.lower(), [])
+            if not day_slots:
+                continue
+
+            d_str = d_obj.strftime("%Y-%m-%d")
+            for s in day_slots:
+                sub = str(s.get("subject_name") or "Mata Pelajaran")
+                subject_counters[sub] = subject_counters.get(sub, 0) + 1
+                rec_cnt = recorded_map.get((d_str, str(s.get("jp", "")), sub), 0)
+
+                meetings.append({
+                    "pertemuan_ke": subject_counters[sub],
+                    "date": d_str,
+                    "day": day_name,
+                    "semester": sem_name,
+                    "jp": s["jp"],
+                    "time_range": s["time_range"],
+                    "class_name": s["class_name"],
+                    "id_class": s["id_class"],
+                    "teacher_code": s["teacher_code"],
+                    "teacher_id": s.get("teacher_id"),
+                    "teacher_name": s["teacher_name"],
+                    "subject_name": sub,
+                    "is_recorded": rec_cnt > 0,
+                    "recorded_count": rec_cnt,
+                })
+
+        return {
+            "is_approved": True,
+            "approval_data": approval_check.get("approval_data"),
+            "message": f"Ditemukan {len(meetings)} pertemuan terjadwal pada Tahun Pelajaran ini.",
+            "is_admin_view": is_admin,
+            "teacher_name": employee.formatted_name if employee else None,
+            "has_calendar": has_calendar,
+            "classes": accessible_classes,
+            "selected_class_id": effective_class_id,
+            "meetings": meetings,
+        }
+
+    def _verify_teacher_session_access(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        day_name: str,
+        jp: Optional[str],
+        subject_name: Optional[str],
+        user_payload: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Pastikan guru yang login benar-benar mengampu MK & kelas tersebut pada jadwal sah."""
+        if self.is_admin_role(user_payload):
+            return True
+
+        accessible_slots = self.get_teaching_slots(
+            db,
+            id_school_information=id_school_information,
+            day=day_name,
+            id_class=id_class,
+            user_payload=user_payload,
+        )
+        if not accessible_slots:
+            return False
+
+        for s in accessible_slots:
+            jp_match = (not jp) or (str(s.get("jp")) == str(jp))
+            sub_match = (not subject_name) or (
+                str(s.get("subject_name", "")).strip().lower() == str(subject_name).strip().lower()
+            )
+            if jp_match and sub_match:
+                return True
+        return False
+
+    def get_class_attendance_sheet(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        date_str: str,
+        jp: Optional[str] = None,
+        subject_name: Optional[str] = None,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Ambil lembar presensi kelas untuk tanggal dan slot KBM tertentu dengan validasi pengesahan, kalender akademik, & hak akses guru."""
+        approval_check = self.check_schedule_approval(db, id_school_information)
+
+        # STRICT RULE 1: Jika jadwal belum disahkan, JANGAN tampilkan siswa dan guru!
+        if not approval_check["is_approved"]:
+            return {
+                "is_schedule_approved": False,
+                "is_holiday": False,
+                "is_authorized": False,
+                "message": (
+                    "Jadwal Pelajaran belum disahkan/dikonfirmasi oleh Kepala Sekolah. "
+                    "Data siswa dan guru tidak dapat ditampilkan sampai jadwal resmi disahkan."
+                ),
+                "approval_data": approval_check.get("approval_data"),
+                "students": [],
+                "recap": {"HADIR": 0, "IZIN": 0, "SAKIT": 0, "ALPA": 0, "TOTAL": 0},
+            }
+
+        # STRICT RULE 2: Jika tanggal adalah hari libur (kalender akademik / akhir pekan), JANGAN tampilkan siswa!
+        holiday_info = self.check_holiday(db, id_school_information, date_str)
+        if holiday_info["is_holiday"]:
+            return {
+                "is_schedule_approved": True,
+                "is_holiday": True,
+                "holiday_reason": holiday_info["reason"],
+                "is_authorized": True,
+                "message": f"Tidak ada pembukaan presensi pada hari libur ({holiday_info['reason']}).",
+                "approval_data": approval_check.get("approval_data"),
+                "students": [],
+                "recap": {"HADIR": 0, "IZIN": 0, "SAKIT": 0, "ALPA": 0, "TOTAL": 0},
+            }
+
+        # STRICT RULE 3: Guru hanya bisa mengakses MK & kelas yang diampu
+        if not self._verify_teacher_session_access(
+            db,
+            id_school_information=id_school_information,
+            id_class=id_class,
+            day_name=holiday_info["day_name"],
+            jp=jp,
+            subject_name=subject_name,
+            user_payload=user_payload,
+        ):
+            return {
+                "is_schedule_approved": True,
+                "is_holiday": False,
+                "is_authorized": False,
+                "message": "Akses ditolak: Anda tidak mengampu mata pelajaran pada kelas atau sesi pertemuan ini.",
+                "approval_data": approval_check.get("approval_data"),
+                "students": [],
+                "recap": {"HADIR": 0, "IZIN": 0, "SAKIT": 0, "ALPA": 0, "TOTAL": 0},
+            }
+
+        try:
+            date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            date_obj = datetime.now().date()
+            date_str = date_obj.strftime("%Y-%m-%d")
+
+        student_models = self.repository.get_students_by_class_id(db, id_class)
+        existing_records = self.repository.get_session_attendances(
+            db,
+            id_school_information=id_school_information,
+            id_class=id_class,
+            date_obj=date_obj,
+            jp=jp,
+            subject_name=subject_name,
+        )
+
+        attendance_by_student: Dict[str, StudentAttendanceModel] = {
+            r.id_student: r for r in existing_records
+        }
+
+        recap = {"HADIR": 0, "IZIN": 0, "SAKIT": 0, "ALPA": 0, "TOTAL": len(student_models)}
+        student_items = []
+
+        for st in student_models:
+            existing = attendance_by_student.get(st.id)
+            current_status = existing.status if existing else "HADIR"
+            current_notes = existing.notes if existing else ""
+
+            if current_status in recap:
+                recap[current_status] += 1
+
+            full_name = f"{st.first_name} {st.last_name or ''}".strip()
+            student_items.append({
+                "id_student": st.id,
+                "nis": st.nis,
+                "nisn": st.nisn,
+                "name": full_name,
+                "gender": st.gender,
+                "profile_url": st.profile_url,
+                "status": current_status,
+                "notes": current_notes,
+                "attendance_id": existing.id_student_attendance if existing else None,
+            })
+
+        return {
+            "is_schedule_approved": True,
+            "is_holiday": False,
+            "is_authorized": True,
+            "message": "Data siswa siap untuk pencatatan presensi.",
+            "approval_data": approval_check.get("approval_data"),
+            "date": date_str,
+            "id_class": id_class,
+            "jp": jp,
+            "subject_name": subject_name,
+            "students": student_items,
+            "recap": recap,
+        }
+
+    def save_batch_attendance(
+        self,
+        db: Session,
+        payload: BatchStudentAttendanceCreateDto,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Menyimpan data presensi banyak siswa dengan validasi pengesahan jadwal, kalender akademik, & otorisasi guru."""
+        approval_check = self.check_schedule_approval(db, payload.id_school_information)
+        if not approval_check["is_approved"]:
+            raise ValueError(
+                "Pencatatan presensi ditolak: Roster Jadwal Pelajaran belum disahkan oleh Kepala Sekolah."
+            )
+
+        holiday_info = self.check_holiday(db, payload.id_school_information, payload.date)
+        if holiday_info["is_holiday"]:
+            raise ValueError(
+                f"Pencatatan presensi ditolak: Tanggal {payload.date} adalah hari libur ({holiday_info['reason']})."
+            )
+
+        if not self._verify_teacher_session_access(
+            db,
+            id_school_information=payload.id_school_information,
+            id_class=payload.id_class,
+            day_name=holiday_info["day_name"],
+            jp=payload.jp,
+            subject_name=payload.subject_name,
+            user_payload=user_payload,
+        ):
+            raise ValueError(
+                "Akses ditolak: Anda tidak mengampu mata pelajaran pada kelas atau jam pelajaran ini."
+            )
+
+        employee = self.get_employee_by_user(db, user_payload)
+        if employee and not payload.id_teacher:
+            payload.id_teacher = employee.id
+        if employee and not payload.teacher_name:
+            payload.teacher_name = employee.formatted_name
+
+        saved = self.repository.save_batch_attendance(db, payload)
+        return {
+            "saved_count": len(saved),
+            "date": payload.date,
+            "id_class": payload.id_class,
+            "jp": payload.jp,
+            "subject_name": payload.subject_name,
+        }
+
+    def get_recap(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: Optional[str] = None,
+        date_start: Optional[str] = None,
+        date_end: Optional[str] = None,
+    ) -> Dict[str, int]:
+        d_start = datetime.strptime(date_start, "%Y-%m-%d").date() if date_start else None
+        d_end = datetime.strptime(date_end, "%Y-%m-%d").date() if date_end else None
+        return self.repository.get_recap(db, id_school_information, id_class, d_start, d_end)
+
+    def _ensure_settings_table(self, db: Session):
+        try:
+            AttendanceSettingModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        except Exception:
+            pass
+
+    def get_user_settings(
+        self, db: Session, user_payload: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        self._ensure_settings_table(db)
+        user_id = (user_payload or {}).get("sub")
+        if not user_id:
+            return {
+                "use_face_verification": True,
+                "use_geolocation": True,
+                "school_latitude": None,
+                "school_longitude": None,
+                "max_radius_meters": 200,
+            }
+
+        setting = (
+            db.query(AttendanceSettingModel)
+            .filter(AttendanceSettingModel.user_id == user_id)
+            .first()
+        )
+        if not setting:
+            setting = AttendanceSettingModel(
+                user_id=user_id,
+                use_face_verification=True,
+                use_geolocation=True,
+                school_latitude=None,
+                school_longitude=None,
+                max_radius_meters=200,
+            )
+            db.add(setting)
+            db.commit()
+            db.refresh(setting)
+
+        return {
+            "id_setting": setting.id_setting,
+            "user_id": setting.user_id,
+            "use_face_verification": bool(setting.use_face_verification),
+            "use_geolocation": bool(setting.use_geolocation),
+            "school_latitude": setting.school_latitude,
+            "school_longitude": setting.school_longitude,
+            "max_radius_meters": setting.max_radius_meters,
+        }
+
+    def update_user_settings(
+        self,
+        db: Session,
+        user_payload: Optional[Dict[str, Any]],
+        payload: AttendanceSettingUpdateDto,
+    ) -> Dict[str, Any]:
+        self._ensure_settings_table(db)
+        user_id = (user_payload or {}).get("sub")
+        if not user_id:
+            raise ValueError("User tidak terautentikasi.")
+
+        setting = (
+            db.query(AttendanceSettingModel)
+            .filter(AttendanceSettingModel.user_id == user_id)
+            .first()
+        )
+        if not setting:
+            setting = AttendanceSettingModel(user_id=user_id)
+
+        setting.use_face_verification = payload.use_face_verification
+        setting.use_geolocation = payload.use_geolocation
+        setting.school_latitude = payload.school_latitude
+        setting.school_longitude = payload.school_longitude
+        setting.max_radius_meters = payload.max_radius_meters
+
+        db.add(setting)
+        db.commit()
+        db.refresh(setting)
+
+        return {
+            "id_setting": setting.id_setting,
+            "user_id": setting.user_id,
+            "use_face_verification": bool(setting.use_face_verification),
+            "use_geolocation": bool(setting.use_geolocation),
+            "school_latitude": setting.school_latitude,
+            "school_longitude": setting.school_longitude,
+            "max_radius_meters": setting.max_radius_meters,
+        }
+
+    @staticmethod
+    def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        r = 6371000.0
+        phi1, phi2 = math.radians(lat1), math.radians(lat2)
+        dphi = math.radians(lat2 - lat1)
+        dlambda = math.radians(lon2 - lon1)
+        a = (
+            math.sin(dphi / 2) ** 2
+            + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+        )
+        return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+    def scan_student_attendance(
+        self,
+        db: Session,
+        payload: ScanAttendanceDto,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Catat presensi siswa melalui Scan Barcode/QR Guru dengan verifikasi wajah DeepFace & Anti-Spoofing (MiniFASNet) serta Geolocation."""
+        approval_check = self.check_schedule_approval(db, payload.id_school_information)
+        if not approval_check["is_approved"]:
+            raise ValueError(
+                "Scan presensi ditolak: Roster Jadwal Pelajaran belum disahkan oleh Kepala Sekolah."
+            )
+
+        holiday_info = self.check_holiday(db, payload.id_school_information, payload.date)
+        if holiday_info["is_holiday"]:
+            raise ValueError(
+                f"Scan presensi ditolak: Tanggal {payload.date} adalah hari libur ({holiday_info['reason']})."
+            )
+
+        is_student_user = (
+            user_payload.get("user_type") == "student"
+            or "student" in [str(r).lower() for r in user_payload.get("roles", [])]
+        ) if user_payload else False
+
+        student = None
+        teacher_id = payload.id_teacher
+        teacher_name = payload.teacher_name
+
+        if is_student_user:
+            # Siswa login mandiri yang melakukan scan QR barcode guru
+            student = (
+                db.query(StudentModel)
+                .join(
+                    class_student_association,
+                    StudentModel.id == class_student_association.c.id_student,
+                )
+                .filter(
+                    class_student_association.c.id_class == payload.id_class,
+                    StudentModel.user_id == user_payload.get("user_id"),
+                    StudentModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if not student and payload.barcode_value:
+                b_clean = payload.barcode_value.strip()
+                student = (
+                    db.query(StudentModel)
+                    .join(
+                        class_student_association,
+                        StudentModel.id == class_student_association.c.id_student,
+                    )
+                    .filter(
+                        class_student_association.c.id_class == payload.id_class,
+                        StudentModel.deleted_at.is_(None),
+                        (
+                            (StudentModel.nis == b_clean)
+                            | (StudentModel.nisn == b_clean)
+                            | (StudentModel.id == b_clean)
+                        ),
+                    )
+                    .first()
+                )
+            if not student:
+                raise ValueError("Akses ditolak: Anda tidak terdaftar sebagai siswa aktif pada kelas ini.")
+
+            # Pastikan kelas ini memiliki jadwal sah untuk sesi & mapel ini pada hari tersebut
+            class_slots = self.get_teaching_slots(
+                db,
+                id_school_information=payload.id_school_information,
+                day=holiday_info["day_name"],
+                id_class=payload.id_class,
+                user_payload=None,
+            )
+            matched_slot = next(
+                (
+                    s
+                    for s in class_slots
+                    if (not payload.jp or str(s.get("jp")) == str(payload.jp))
+                    and (not payload.subject_name or s.get("subject_name") == payload.subject_name)
+                ),
+                None,
+            )
+            if not matched_slot:
+                raise ValueError(
+                    f"Sesi KBM {payload.subject_name or ''} {payload.jp or ''} tidak terjadwal untuk kelas ini pada hari {holiday_info['day_name']}."
+                )
+            if not teacher_id:
+                teacher_id = matched_slot.get("id_employee")
+            if not teacher_name:
+                teacher_name = matched_slot.get("teacher_name")
+        else:
+            # Guru atau Admin yang melakukan scan barcode siswa
+            if not self._verify_teacher_session_access(
+                db,
+                id_school_information=payload.id_school_information,
+                id_class=payload.id_class,
+                day_name=holiday_info["day_name"],
+                jp=payload.jp,
+                subject_name=payload.subject_name,
+                user_payload=user_payload,
+            ):
+                raise ValueError(
+                    "Akses ditolak: Anda tidak mengampu mata pelajaran pada kelas atau sesi ini."
+                )
+
+            barcode_clean = payload.barcode_value.strip() if payload.barcode_value else ""
+            student = (
+                db.query(StudentModel)
+                .join(
+                    class_student_association,
+                    StudentModel.id == class_student_association.c.id_student,
+                )
+                .filter(
+                    class_student_association.c.id_class == payload.id_class,
+                    StudentModel.deleted_at.is_(None),
+                    (
+                        (StudentModel.nis == barcode_clean)
+                        | (StudentModel.nisn == barcode_clean)
+                        | (StudentModel.id == barcode_clean)
+                    ),
+                )
+                .first()
+            )
+            if not student:
+                raise ValueError(
+                    f"Siswa dengan kode/NIS/NISN '{barcode_clean}' tidak ditemukan pada kelas ini."
+                )
+
+            employee = self.get_employee_by_user(db, user_payload)
+            if not teacher_id and employee:
+                teacher_id = employee.id
+            if not teacher_name and employee:
+                teacher_name = employee.formatted_name
+
+        student_name = f"{student.first_name} {student.last_name or ''}".strip()
+        settings = self.get_user_settings(db, user_payload)
+
+        # 1. Geolocation Check (jika aktif)
+        geo_verified = False
+        distance_meters: Optional[float] = None
+        if settings["use_geolocation"]:
+            if payload.latitude is None or payload.longitude is None:
+                raise ValueError(
+                    "Lokasi GPS diperlukan karena fitur Geolocation sedang aktif. Izinkan akses lokasi di browser perangkat Anda."
+                )
+            if (
+                settings["school_latitude"] is not None
+                and settings["school_longitude"] is not None
+            ):
+                distance_meters = self._haversine_meters(
+                    payload.latitude,
+                    payload.longitude,
+                    float(settings["school_latitude"]),
+                    float(settings["school_longitude"]),
+                )
+                max_r = int(settings["max_radius_meters"] or 200)
+                if distance_meters > max_r:
+                    raise ValueError(
+                        f"Lokasi berada di luar radius sekolah ({int(distance_meters)}m > batas {max_r}m)."
+                    )
+            geo_verified = True
+
+        # 2. DeepFace Verification with Anti-Spoofing (jika aktif)
+        face_verified = False
+        face_distance: Optional[float] = None
+        antispoof_verified = False
+        antispoof_score: Optional[float] = None
+
+        if settings["use_face_verification"]:
+            if not payload.face_image_base64:
+                raise ValueError(
+                    "Foto kamera wajah diperlukan untuk verifikasi presensi (DeepFace + Anti-Spoofing)."
+                )
+            if not student.profile_url:
+                raise ValueError(
+                    f"Siswa {student_name} belum memiliki foto profil terdaftar untuk dicocokkan oleh DeepFace."
+                )
+
+            upload_rec = (
+                db.query(UploadFileModel)
+                .filter(UploadFileModel.id == student.profile_url)
+                .first()
+            )
+            if not upload_rec or not upload_rec.file_url:
+                raise ValueError(
+                    f"File foto profil siswa {student_name} tidak ditemukan di server."
+                )
+
+            ref_path = upload_rec.file_url
+            if not os.path.isabs(ref_path):
+                ref_path = os.path.join(os.getcwd(), ref_path)
+            if not os.path.exists(ref_path):
+                raise ValueError(
+                    f"File foto profil siswa {student_name} tidak tersedia di penyimpanan ({upload_rec.file_url})."
+                )
+
+            b64_data = payload.face_image_base64
+            if "," in b64_data:
+                b64_data = b64_data.split(",", 1)[1]
+
+            tmp_path = None
+            try:
+                img_bytes = base64.b64decode(b64_data)
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
+                    tmp.write(img_bytes)
+                    tmp_path = tmp.name
+
+                from deepface import DeepFace
+
+                # Langkah A: Deteksi Anti-Spoofing (MiniFASNet via DeepFace)
+                extract_res = None
+                try:
+                    extract_res = DeepFace.extract_faces(
+                        img_path=tmp_path,
+                        detector_backend="yunet",
+                        anti_spoofing=True,
+                        enforce_detection=False,
+                    )
+                except Exception:
+                    extract_res = DeepFace.extract_faces(
+                        img_path=tmp_path,
+                        detector_backend="opencv",
+                        anti_spoofing=True,
+                        enforce_detection=False,
+                    )
+
+                if not extract_res or not isinstance(extract_res, list):
+                    raise ValueError(
+                        "Wajah tidak terdeteksi oleh kamera. Hadapkan wajah Anda secara langsung ke kamera dengan pencahayaan memadai."
+                    )
+
+                valid_detected = [
+                    f
+                    for f in extract_res
+                    if isinstance(f, dict)
+                    and int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0) > 10
+                    and int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0) > 10
+                ]
+                if not valid_detected:
+                    raise ValueError(
+                        "Wajah tidak terdeteksi dengan jelas di kamera. Pastikan wajah tidak tertutup masker atau bayangan gelap."
+                    )
+
+                main_detected = max(
+                    valid_detected,
+                    key=lambda f: (
+                        int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0)
+                        * int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0)
+                    ),
+                )
+
+                is_real = main_detected.get("is_real")
+                score_val = main_detected.get("antispoof_score")
+                antispoof_score = float(score_val) if score_val is not None else 1.0
+
+                if is_real is False:
+                    raise ValueError(
+                        f"Presensi ditolak! Terdeteksi manipulasi/wajah palsu (Anti-Spoofing FAKE: skor {antispoof_score:.2f}). "
+                        "Dilarang menggunakan foto cetak, foto pada layar HP lain, atau manipulasi gambar. "
+                        "Harap gunakan wajah asli Anda di depan kamera!"
+                    )
+                antispoof_verified = True
+
+                # Langkah B: Verifikasi Kemiripan Wajah (DeepFace Verify)
+                verify_res = DeepFace.verify(
+                    img1_path=tmp_path,
+                    img2_path=ref_path,
+                    model_name="Facenet",
+                    detector_backend="yunet",
+                    enforce_detection=False,
+                )
+                face_distance = float(verify_res.get("distance", 1.0))
+                if not verify_res.get("verified", False):
+                    raise ValueError(
+                        f"Verifikasi wajah DeepFace gagal: wajah kamera tidak cocok dengan foto profil siswa {student_name} (jarak kemiripan: {face_distance:.3f})."
+                    )
+                face_verified = True
+            except ValueError:
+                raise
+            except Exception as df_err:
+                raise ValueError(
+                    f"Gagal memverifikasi wajah dengan DeepFace: {str(df_err)}"
+                )
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+        # Simpan presensi siswa sebagai HADIR
+        note_parts = ["Scan Barcode Guru" if is_student_user else "Scan Barcode"]
+        if face_verified:
+            spoof_txt = f"Anti-Spoofing ASLI: {antispoof_score:.2f}" if antispoof_score is not None else "Anti-Spoofing ASLI"
+            note_parts.append(f"DeepFace Verified ({spoof_txt})")
+        if geo_verified:
+            coord_txt = f"GPS ({payload.latitude:.5f}, {payload.longitude:.5f})"
+            if distance_meters is not None:
+                coord_txt += f" [{int(distance_meters)}m]"
+            note_parts.append(coord_txt)
+
+        batch_dto = BatchStudentAttendanceCreateDto(
+            id_school_information=payload.id_school_information,
+            id_class=payload.id_class,
+            id_teacher=teacher_id,
+            teacher_name=teacher_name,
+            subject_name=payload.subject_name,
+            date=payload.date,
+            day=payload.day,
+            jp=payload.jp,
+            time_range=payload.time_range,
+            attendances=[
+                {
+                    "id_student": student.id,
+                    "status": "HADIR",
+                    "notes": " • ".join(note_parts),
+                }
+            ],
+        )
+        self.repository.save_batch_attendance(db, batch_dto)
+
+        return {
+            "id_student": student.id,
+            "name": student_name,
+            "nis": student.nis,
+            "nisn": student.nisn,
+            "status": "HADIR",
+            "face_verified": face_verified,
+            "face_distance": face_distance,
+            "antispoof_verified": antispoof_verified,
+            "antispoof_score": antispoof_score,
+            "geo_verified": geo_verified,
+            "distance_meters": round(distance_meters, 1) if distance_meters is not None else None,
+            "notes": " • ".join(note_parts),
+        }

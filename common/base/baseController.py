@@ -8,7 +8,7 @@ class PaginationParams:
     def __init__(
         self,
         page: int = Query(default=1, ge=1, description="Nomor halaman (mulai dari 1)"),
-        limit: int = Query(default=10, ge=1, le=100, description="Jumlah data per halaman (max 100)"),
+        limit: int = Query(default=10, ge=1, le=500, description="Jumlah data per halaman (max 500)"),
         value: Optional[str] = Query(default=None, description="Kata kunci pencarian"),
         sort: Optional[str] = Query(default=None, description="Kolom untuk sorting"),
         order_by: Optional[str] = Query(default="desc", description="Arah sorting: asc atau desc"),

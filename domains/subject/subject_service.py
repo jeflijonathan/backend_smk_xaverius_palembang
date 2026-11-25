@@ -55,6 +55,11 @@ class SubjectService:
             create_data["id_category_subject"] = cat_id
             create_data.pop("category_subject_id", None)
 
+        # Convert empty strings to None for FK fields
+        for fk_field in ("id_major", "id_category_subject"):
+            if fk_field in create_data and not create_data[fk_field]:
+                create_data[fk_field] = None
+
         # Auto-compute fase if kelas is provided
         if create_data.get("kelas"):
             create_data["fase"] = calculate_fase(create_data["kelas"])
@@ -66,6 +71,11 @@ class SubjectService:
         update_data = data.dict(exclude_unset=True)
         if "category_subject_id" in update_data and not update_data.get("id_category_subject"):
             update_data["id_category_subject"] = update_data.pop("category_subject_id")
+
+        # Convert empty strings to None for FK fields
+        for fk_field in ("id_major", "id_category_subject"):
+            if fk_field in update_data and not update_data[fk_field]:
+                update_data[fk_field] = None
 
         # Auto-compute fase if kelas is provided
         if "kelas" in update_data:

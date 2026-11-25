@@ -7,6 +7,7 @@ from common.base.baseMysql import BaseMySQLService
 from domains.classes.class_model import ClassModel
 from domains.classroom.classroom_model import ClassRoomModel
 from domains.employee.employee_model import EmployeeModel
+from domains.users.user_model import UserModel
 from domains.schoolInformation.school_information_model import SchoolInformationModel
 from domains.subject.subject_model import SchoolSubjectModel
 from domains.teacherSubject.teacher_subject_model import TeacherSubjectModel
@@ -28,7 +29,9 @@ class TeachingRepository(BaseMySQLService[TeacherSubjectModel]):
         stmt = (
             select(TeacherSubjectModel)
             .options(
-                joinedload(TeacherSubjectModel.teacher),
+                joinedload(TeacherSubjectModel.teacher)
+                .joinedload(EmployeeModel.user)
+                .joinedload(UserModel.roles),
                 joinedload(TeacherSubjectModel.subject),
                 joinedload(TeacherSubjectModel.classrooms).joinedload(
                     ClassRoomModel.class_

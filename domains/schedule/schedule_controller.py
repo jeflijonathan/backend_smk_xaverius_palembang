@@ -12,6 +12,8 @@ from domains.schedule.dto.schedule_dto import (
     ScheduleUpdate,
     TeacherScheduleRequestCreate,
     TeacherScheduleRequestUpdate,
+    ScheduleClassExtraCreate,
+    ScheduleClassExtraBatchSave,
 )
 
 _service = ScheduleService()
@@ -638,6 +640,41 @@ class CategoryExtraController(
                 cls.handle_error(detail=str(error))
 
 
+class ScheduleClassExtraController(
+    BaseController, prefix="/schedule-class-extras", tags=["Schedule Class Extras"]
+):
+    @classmethod
+    def register_routes(cls):
+        @cls.router.get("/{id_school_information}", status_code=status.HTTP_200_OK)
+        def get_by_school_info(id_school_information: str, db: Session = Depends(get_db)):
+            try:
+                records = _service.get_class_extras_by_school_info(db, id_school_information)
+                return cls.handle_success(
+                    data=records,
+                    message="Data ekstra jadwal per kelas berhasil diambil",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/batch", status_code=status.HTTP_200_OK)
+        def batch_save(
+            payload: ScheduleClassExtraBatchSave,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                saved = _service.save_class_extras_batch(
+                    db,
+                    id_school_information=payload.id_school_information,
+                    items=payload.items,
+                )
+                return cls.handle_success(
+                    data=saved,
+                    message="Data ekstra jadwal per kelas berhasil disimpan ke database",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+
 CategoryScheduleTimeController.register_routes()
 ScheduleTimeController.register_routes()
 ScheduleController.register_routes()
@@ -646,5 +683,7 @@ RosterScheduleController.register_routes()
 MatrixScheduleController.register_routes()
 TeacherScheduleRequestController.register_routes()
 CategoryExtraController.register_routes()
+ScheduleClassExtraController.register_routes()
+
 
 

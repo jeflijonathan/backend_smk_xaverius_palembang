@@ -125,3 +125,36 @@ class TeacherScheduleRequestResponse(TeacherScheduleRequestBase):
     class Config:
         from_attributes = True
 
+
+# ScheduleClassExtra DTOs
+class ScheduleClassExtraBase(BaseModel):
+    id_school_information: str
+    row_id: str
+    day: str
+    jp: Optional[str] = None
+    time_range: Optional[str] = None
+    class_name: str
+    id_class: Optional[str] = None
+    extra_name: str
+    id_category_extra: Optional[str] = None
+    status: Optional[bool] = True
+
+
+class ScheduleClassExtraCreate(ScheduleClassExtraBase):
+    pass
+
+
+class ScheduleClassExtraBatchSave(BaseModel):
+    id_school_information: str
+    items: List[ScheduleClassExtraCreate]
+
+
+class ScheduleClassExtraResponse(ScheduleClassExtraBase):
+    id_schedule_class_extra: str
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+

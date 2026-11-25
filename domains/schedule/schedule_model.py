@@ -1,5 +1,6 @@
 import uuid
 from sqlalchemy import Column, String, Boolean, ForeignKey, Text, Integer
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import relationship, synonym
 from config.database.db import Base
 from common.consts.timestamps import Timestamps
@@ -110,7 +111,7 @@ class SchoolRosterModel(Base, Timestamps):
         nullable=False,
         unique=True,
     )
-    schedules = Column(Text, nullable=False)
+    schedules = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=False)
     is_synced = Column(Boolean, default=True, nullable=False)
 
     school_information = relationship(
@@ -133,11 +134,11 @@ class SchoolMatrixScheduleModel(Base, Timestamps):
         nullable=False,
         unique=True,
     )
-    matrix_data = Column(Text, nullable=False)
-    teachers_data = Column(Text, nullable=True)
-    guru_piket_data = Column(Text, nullable=True)
-    classes_data = Column(Text, nullable=True)
-    approval_data = Column(Text, nullable=True)
+    matrix_data = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=False)
+    teachers_data = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
+    guru_piket_data = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
+    classes_data = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
+    approval_data = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
     is_synced = Column(Boolean, default=True, nullable=False)
     status = Column(Boolean, default=True, nullable=False)
 
@@ -186,6 +187,53 @@ class CategoryExtraModel(Base, Timestamps):
     name = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
     status = Column(Boolean, default=True, nullable=False)
+
+
+class ScheduleClassExtraModel(Base, Timestamps):
+    __tablename__ = "schedule_class_extras"
+
+    id_schedule_class_extra = Column(
+        String(36), primary_key=True, default=generate_uuid, nullable=False
+    )
+    id = synonym("id_schedule_class_extra")
+
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    row_id = Column(String(100), nullable=False)
+    day = Column(String(50), nullable=False)
+    jp = Column(String(50), nullable=True)
+    time_range = Column(String(50), nullable=True)
+    class_name = Column(String(100), nullable=False)
+    id_class = Column(
+        String(36),
+        ForeignKey("classes.id_class", ondelete="SET NULL"),
+        nullable=True,
+    )
+    extra_name = Column(String(255), nullable=False)
+    id_category_extra = Column(
+        String(36),
+        ForeignKey("category_extras.id_category_extra", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status = Column(Boolean, default=True, nullable=False)
+
+    school_information = relationship(
+        "SchoolInformationModel",
+        foreign_keys=[id_school_information],
+    )
+    class_ = relationship(
+        "ClassModel",
+        foreign_keys=[id_class],
+    )
+    category_extra = relationship(
+        "CategoryExtraModel",
+        foreign_keys=[id_category_extra],
+    )
+
 
 
 

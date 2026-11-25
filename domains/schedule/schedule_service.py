@@ -8,6 +8,7 @@ from domains.schedule.schedule_repository import (
     SchoolRosterRepository,
     SchoolMatrixScheduleRepository,
     TeacherScheduleRequestRepository,
+    ScheduleClassExtraRepository,
 )
 from domains.schedule.dto.schedule_dto import (
     CategoryScheduleTimeCreate,
@@ -18,6 +19,8 @@ from domains.schedule.dto.schedule_dto import (
     ScheduleUpdate,
     TeacherScheduleRequestCreate,
     TeacherScheduleRequestUpdate,
+    ScheduleClassExtraCreate,
+    ScheduleClassExtraBatchSave,
 )
 
 
@@ -29,6 +32,7 @@ class ScheduleService:
         self.school_roster_repo = SchoolRosterRepository()
         self.school_matrix_repo = SchoolMatrixScheduleRepository()
         self.request_repo = TeacherScheduleRequestRepository()
+        self.class_extra_repo = ScheduleClassExtraRepository()
 
     # CategoryScheduleTime methods
     def get_all_category_times(self, db: Session) -> List:
@@ -131,6 +135,29 @@ class ScheduleService:
         classes_parsed = json.loads(record.classes_data) if record.classes_data and isinstance(record.classes_data, str) else (record.classes_data or [])
         approval_parsed = json.loads(record.approval_data) if getattr(record, "approval_data", None) and isinstance(record.approval_data, str) else (getattr(record, "approval_data", None) or None)
 
+        # Merge data dari tabel khusus schedule_class_extras ke dalam matrix_parsed
+        try:
+            extras_from_table = self.get_class_extras_by_school_info(db, id_school_information)
+            if extras_from_table and isinstance(matrix_parsed, list):
+                extras_by_row = {}
+                for ex in extras_from_table:
+                    rid = ex.get("row_id")
+                    cname = ex.get("class_name")
+                    ename = ex.get("extra_name")
+                    if rid and cname and ename:
+                        if rid not in extras_by_row:
+                            extras_by_row[rid] = {}
+                        extras_by_row[rid][cname] = ename
+
+                for row in matrix_parsed:
+                    rid = str(row.get("id"))
+                    if rid in extras_by_row:
+                        if not row.get("classExtraActivities"):
+                            row["classExtraActivities"] = {}
+                        row["classExtraActivities"].update(extras_by_row[rid])
+        except Exception as err:
+            print(f"[Warning Load Schedule Class Extras]: {err}")
+
         return {
             "id_matrix_schedule": record.id_matrix_schedule,
             "id_school_information": record.id_school_information,
@@ -201,6 +228,16 @@ class ScheduleService:
             )
         except Exception as e:
             print(f"[Warning Sync Relational Schedules]: {e}")
+
+        # Sinkronkan ke tabel khusus schedule_class_extras (data ekstra per kelas)
+        try:
+            self.sync_schedule_class_extras(
+                db,
+                id_school_information=id_school_information,
+                matrix_data=matrix_data,
+            )
+        except Exception as e:
+            print(f"[Warning Sync Schedule Class Extras]: {e}")
 
         return self.get_matrix_by_school_info(db, id_school_information)
 
@@ -551,6 +588,162 @@ class ScheduleService:
                 db.commit()
         except Exception:
             db.rollback()
+
+    # ScheduleClassExtra methods (Tabel Khusus Data Ekstra Per Kelas)
+    def get_class_extras_by_school_info(self, db: Session, id_school_information: str) -> List[Dict[str, Any]]:
+        from domains.schedule.schedule_model import ScheduleClassExtraModel
+        records = db.query(ScheduleClassExtraModel).filter(
+            ScheduleClassExtraModel.id_school_information == id_school_information
+        ).all()
+        return [
+            {
+                "id_schedule_class_extra": r.id_schedule_class_extra,
+                "id_school_information": r.id_school_information,
+                "row_id": r.row_id,
+                "day": r.day,
+                "jp": r.jp,
+                "time_range": r.time_range,
+                "class_name": r.class_name,
+                "id_class": r.id_class,
+                "extra_name": r.extra_name,
+                "id_category_extra": r.id_category_extra,
+                "status": r.status,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            for r in records
+        ]
+
+    def sync_schedule_class_extras(
+        self,
+        db: Session,
+        id_school_information: str,
+        matrix_data: Any,
+    ) -> Dict[str, Any]:
+        from domains.schedule.schedule_model import ScheduleClassExtraModel, CategoryExtraModel
+        from domains.classes.class_model import ClassModel
+
+        if isinstance(matrix_data, str):
+            try:
+                matrix_data = json.loads(matrix_data)
+            except Exception:
+                matrix_data = []
+
+        if not isinstance(matrix_data, list):
+            return {"synced_count": 0}
+
+        # Map kelas (nama kelas -> id_class)
+        class_map = {}
+        for c in db.query(ClassModel).all():
+            if c.name:
+                class_map[c.name.strip().upper()] = c.id_class
+
+        # Map kategori ekstra (nama -> id_category_extra)
+        cat_extra_map = {}
+        for cat in db.query(CategoryExtraModel).all():
+            if cat.name:
+                cat_extra_map[cat.name.strip().upper()] = cat.id_category_extra
+
+        # Hapus data ekstra lama pada periode ini agar sinkron bersih
+        db.query(ScheduleClassExtraModel).filter(
+            ScheduleClassExtraModel.id_school_information == id_school_information
+        ).delete(synchronize_session=False)
+
+        synced_count = 0
+        for row in matrix_data:
+            special = row.get("specialActivity")
+            is_ekstra = False
+            if special:
+                atype = str(special.get("activityType", "")).upper()
+                title = str(special.get("title", "")).upper()
+                if "EKSTRA" in atype or "PRAMUKA" in atype or "EKSTRA" in title:
+                    is_ekstra = True
+
+            # HANYA sinkronkan data untuk baris yang merupakan kegiatan EKSTRA
+            if not is_ekstra:
+                continue
+
+            class_extras = row.get("classExtraActivities") or {}
+            if class_extras:
+                row_id = str(row.get("id") or f"row-{row.get('day')}-{row.get('jp')}")
+                day = str(row.get("day", "Senin"))
+                jp = str(row.get("jp", "-"))
+                time_range = str(row.get("timeRange", ""))
+
+                for cname, extra_name in class_extras.items():
+                    if not extra_name:
+                        continue
+                    clean_cname = str(cname).strip()
+                    clean_extra = str(extra_name).strip()
+                    cid = class_map.get(clean_cname.upper())
+                    cat_id = cat_extra_map.get(clean_extra.upper())
+
+                    record = ScheduleClassExtraModel(
+                        id_school_information=id_school_information,
+                        row_id=row_id,
+                        day=day,
+                        jp=jp,
+                        time_range=time_range,
+                        class_name=clean_cname,
+                        id_class=cid,
+                        extra_name=clean_extra,
+                        id_category_extra=cat_id,
+                        status=True,
+                    )
+                    db.add(record)
+                    synced_count += 1
+
+        db.commit()
+        return {"synced_count": synced_count}
+
+    def save_class_extras_batch(
+        self,
+        db: Session,
+        id_school_information: str,
+        items: List[Any],
+    ) -> List[Dict[str, Any]]:
+        from domains.schedule.schedule_model import ScheduleClassExtraModel, CategoryExtraModel
+        from domains.classes.class_model import ClassModel
+
+        class_map = {}
+        for c in db.query(ClassModel).all():
+            if c.name:
+                class_map[c.name.strip().upper()] = c.id_class
+
+        cat_extra_map = {}
+        for cat in db.query(CategoryExtraModel).all():
+            if cat.name:
+                cat_extra_map[cat.name.strip().upper()] = cat.id_category_extra
+
+        # Hapus data sebelumnya untuk periode ini
+        db.query(ScheduleClassExtraModel).filter(
+            ScheduleClassExtraModel.id_school_information == id_school_information
+        ).delete(synchronize_session=False)
+
+        for item in items:
+            item_dict = item if isinstance(item, dict) else item.dict()
+            cname = str(item_dict.get("class_name", "")).strip()
+            extra_name = str(item_dict.get("extra_name", "")).strip()
+            cid = item_dict.get("id_class") or class_map.get(cname.upper())
+            cat_id = item_dict.get("id_category_extra") or cat_extra_map.get(extra_name.upper())
+
+            record = ScheduleClassExtraModel(
+                id_school_information=id_school_information,
+                row_id=str(item_dict.get("row_id", "")),
+                day=str(item_dict.get("day", "Senin")),
+                jp=str(item_dict.get("jp", "-")),
+                time_range=str(item_dict.get("time_range", "")),
+                class_name=cname,
+                id_class=cid,
+                extra_name=extra_name,
+                id_category_extra=cat_id,
+                status=bool(item_dict.get("status", True)),
+            )
+            db.add(record)
+
+        db.commit()
+        return self.get_class_extras_by_school_info(db, id_school_information)
+
 
 
 

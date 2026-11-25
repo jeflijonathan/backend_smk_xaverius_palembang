@@ -1319,7 +1319,7 @@ class AttendanceService:
         )
 
     def _detect_screen_bezel_spoof(self, img_path: str, facial_area: Dict[str, Any]) -> bool:
-        """Deteksi bingkai layar HP/tablet persegi panjang yang membungkus wajah."""
+        """Deteksi bingkai layar HP/tablet persegi panjang atau garis tepi bezel gelap di sekitar wajah."""
         try:
             import cv2
             import numpy as np
@@ -1328,6 +1328,7 @@ class AttendanceService:
             if img is None:
                 return False
 
+            img_h, img_w = img.shape[:2]
             fx = int(facial_area.get("x", facial_area.get("left", 0)) or 0)
             fy = int(facial_area.get("y", facial_area.get("top", 0)) or 0)
             fw = int(facial_area.get("w", facial_area.get("width", 0)) or 0)
@@ -1342,7 +1343,7 @@ class AttendanceService:
             edges = cv2.dilate(edges, kernel, iterations=1)
 
             contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-            img_area = img.shape[0] * img.shape[1]
+            img_area = img_h * img_w
 
             for cnt in contours:
                 area = cv2.contourArea(cnt)
@@ -1364,6 +1365,49 @@ class AttendanceService:
                     and rh >= fh * 1.15
                 ):
                     return True
+
+            # Deteksi garis lurus bezel layar HP (misal hanya sisi kiri/kanan yang masuk frame)
+            lines = cv2.HoughLinesP(
+                edges,
+                rho=1,
+                theta=np.pi / 180,
+                threshold=80,
+                minLineLength=max(80, int(min(img_h, img_w) * 0.35)),
+                maxLineGap=20,
+            )
+            if lines is not None:
+                for line in lines:
+                    x1, y1, x2, y2 = line[0]
+                    dx, dy = abs(x2 - x1), abs(y2 - y1)
+                    # Garis vertikal tegas di kiri/kanan wajah dengan sisi luar jauh lebih gelap (bezel HP)
+                    if dx <= 8 and dy >= img_h * 0.35:
+                        lx = (x1 + x2) // 2
+                        if lx > 18 and lx < img_w - 18 and (lx < fx or lx > fx + fw):
+                            y_top, y_bot = min(y1, y2), max(y1, y2)
+                            left_strip = gray[y_top:y_bot, max(0, lx - 16):max(1, lx - 3)]
+                            right_strip = gray[y_top:y_bot, min(img_w - 1, lx + 3):min(img_w, lx + 16)]
+                            if left_strip.size > 0 and right_strip.size > 0:
+                                l_mean = float(np.mean(left_strip))
+                                r_mean = float(np.mean(right_strip))
+                                # Sisi yang menghadap wajah terang, sisi luar gelap (bezel hitam HP)
+                                if lx > fx + fw and (l_mean - r_mean) >= 28 and r_mean < 65:
+                                    return True
+                                if lx < fx and (r_mean - l_mean) >= 28 and l_mean < 65:
+                                    return True
+                    # Garis horizontal tegas di atas/bawah wajah dengan sisi luar bezel gelap
+                    elif dy <= 8 and dx >= img_w * 0.35:
+                        ly = (y1 + y2) // 2
+                        if ly > 18 and ly < img_h - 18 and (ly < fy or ly > fy + fh):
+                            x_left, x_right = min(x1, x2), max(x1, x2)
+                            top_strip = gray[max(0, ly - 16):max(1, ly - 3), x_left:x_right]
+                            bot_strip = gray[min(img_h - 1, ly + 3):min(img_h, ly + 16), x_left:x_right]
+                            if top_strip.size > 0 and bot_strip.size > 0:
+                                t_mean = float(np.mean(top_strip))
+                                b_mean = float(np.mean(bot_strip))
+                                if ly > fy + fh and (t_mean - b_mean) >= 28 and b_mean < 65:
+                                    return True
+                                if ly < fy and (b_mean - t_mean) >= 28 and t_mean < 65:
+                                    return True
             return False
         except Exception:
             return False
@@ -1391,11 +1435,12 @@ class AttendanceService:
         same_person = DeepFace.verify(
             img1_path=path1,
             img2_path=path2,
-            model_name="Facenet",
+            model_name="ArcFace",
             detector_backend="yunet",
             enforce_detection=False,
+            distance_metric="cosine",
         )
-        if not same_person.get("verified", False):
+        if same_person.get("distance", 1.0) > 0.80:   # threshold longgar antar 2 frame selfie
             raise ValueError(
                 "Verifikasi liveness gagal: wajah pada foto pertama dan foto tantangan tidak cocok."
             )
@@ -1430,13 +1475,19 @@ class AttendanceService:
         chal = (challenge or "").upper()
         if chal in ("TOLEH_KIRI", "TOLEH_KANAN"):
             # Foto datar 2D dari HP tidak bisa mengubah rasio yaw 3D (hidung vs kedua mata)
-            if yaw_delta is not None and yaw_delta < 0.055 and mean_diff < 0.45:
+            # Threshold diturunkan agar toleran: perlu salah SATU dari dua kondisi terpenuhi
+            yaw_ok = yaw_delta is not None and yaw_delta >= 0.025   # gerakan kepala kecil pun valid
+            diff_ok = mean_diff >= 0.18                              # perubahan ekspresi/pencahayaan
+            if not yaw_ok and not diff_ok:
                 raise ValueError(
                     "Liveness gagal! Tidak terdeteksi gerakan menoleh 3D yang valid (terindikasi foto/layar HP statis). "
                     "Silakan hadapkan wajah asli Anda dan tolehkan kepala sedikit sesuai instruksi."
                 )
         else:
-            if mean_diff < 0.22 and (yaw_delta is None or yaw_delta < 0.04):
+            # Tantangan senyum/kedip: cukup ada perubahan ekspresi atau yaw
+            diff_ok = mean_diff >= 0.12
+            yaw_ok = yaw_delta is not None and yaw_delta >= 0.025
+            if not diff_ok and not yaw_ok:
                 raise ValueError(
                     "Liveness gagal! Ekspresi/gerakan wajah tidak berubah antar foto (terindikasi foto statis / layar HP). "
                     "Silakan ikuti instruksi tantangan dengan wajah asli Anda."
@@ -1663,11 +1714,6 @@ class AttendanceService:
                     f"File foto profil siswa {student_name} tidak tersedia di penyimpanan ({upload_rec.file_url})."
                 )
 
-            if is_student_user and not payload.liveness_image_base64:
-                raise ValueError(
-                    "Verifikasi liveness 2-langkah diperlukan. Silakan ambil foto utama dan foto tantangan gerakan."
-                )
-
             b64_data = payload.face_image_base64
             if "," in b64_data:
                 b64_data = b64_data.split(",", 1)[1]
@@ -1699,11 +1745,25 @@ class AttendanceService:
                 # Langkah A: Deteksi Anti-Spoofing (MiniFASNet via DeepFace)
                 main_detected = self._extract_main_face_with_spoof(DeepFace, tmp_path)
 
+                # Validasi jarak wajah agar tidak terlalu dekat/menempel ke kamera
+                import cv2 as _cv2_chk
+                _img_chk = _cv2_chk.imread(tmp_path)
+                if _img_chk is not None:
+                    _ih, _iw = _img_chk.shape[:2]
+                    _fa = main_detected.get("facial_area") or {}
+                    _fw = int(_fa.get("w", _fa.get("width", 0)) or 0)
+                    _fh = int(_fa.get("h", _fa.get("height", 0)) or 0)
+                    if _fh > _ih * 0.68 or _fw > _iw * 0.58:
+                        raise ValueError(
+                            "Posisi wajah terlalu dekat dengan kamera. Jauhkan wajah (±40–50 cm) "
+                            "agar seluruh wajah dan area sekitar terlihat jelas di dalam bingkai."
+                        )
+
                 is_real = main_detected.get("is_real")
                 score_val = main_detected.get("antispoof_score")
                 antispoof_score = float(score_val) if score_val is not None else 1.0
 
-                if is_real is False:
+                if is_real is False or antispoof_score < 0.72:
                     raise ValueError(
                         f"Presensi ditolak! Terdeteksi manipulasi/wajah palsu (Anti-Spoofing FAKE: skor {antispoof_score:.2f}). "
                         "Dilarang menggunakan foto cetak, foto pada layar HP lain, atau manipulasi gambar. "
@@ -1736,17 +1796,24 @@ class AttendanceService:
                 antispoof_verified = True
 
                 # Langkah B: Verifikasi Kemiripan Wajah (DeepFace Verify)
+                # Gunakan ArcFace (lebih akurat untuk wajah Asia) dengan threshold longgar
+                # karena foto selfie kamera vs foto profil berbeda kualitas & sudut.
+                # ArcFace cosine threshold default = 0.68; kita pakai 0.75 agar toleran.
+                FACE_DISTANCE_THRESHOLD = 0.75
                 verify_res = DeepFace.verify(
                     img1_path=tmp_path,
                     img2_path=ref_path,
-                    model_name="Facenet",
+                    model_name="ArcFace",
                     detector_backend="yunet",
                     enforce_detection=False,
+                    distance_metric="cosine",
                 )
                 face_distance = float(verify_res.get("distance", 1.0))
-                if not verify_res.get("verified", False):
+                if face_distance > FACE_DISTANCE_THRESHOLD:
                     raise ValueError(
-                        f"Verifikasi wajah DeepFace gagal: wajah kamera tidak cocok dengan foto profil siswa {student_name} (jarak kemiripan: {face_distance:.3f})."
+                        f"Verifikasi wajah gagal: wajah kamera tidak cocok dengan foto profil siswa {student_name} "
+                        f"(skor kemiripan: {face_distance:.3f}, batas: {FACE_DISTANCE_THRESHOLD}). "
+                        f"Pastikan wajah terlihat jelas, pencahayaan cukup, dan kamera menghadap wajah Anda."
                     )
                 face_verified = True
             except ValueError:

@@ -253,9 +253,14 @@ class AttendanceService:
                 class_map[c_name.strip()] = c_id
 
         db_classes = db.query(ClassModel).filter(ClassModel.deleted_at.is_(None)).all()
+        db_classes.sort(
+            key=lambda c: 0 if getattr(c, "id_school_information", None) == id_school_information else 1
+        )
         for c in db_classes:
             if c.name:
-                class_map[c.name.strip()] = c.id_class
+                key = c.name.strip()
+                if key not in class_map:
+                    class_map[key] = c.id_class
 
         return {
             "rows": rows_data,
@@ -763,17 +768,17 @@ class AttendanceService:
         user_payload: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Menghasilkan matriks presensi pertemuan untuk siswa per mata pelajaran dengan sistem poin (Hadir=1, Sakit=1 toleransi medis, Izin=0.5, Alpa=0)."""
+        user_id = user_payload.get("sub") or user_payload.get("user_id")
         student = (
             db.query(StudentModel)
             .filter(
-                (StudentModel.user_id == user_payload.get("user_id"))
+                (StudentModel.user_id == user_id)
                 | (StudentModel.nis == user_payload.get("identifier")),
                 StudentModel.deleted_at.is_(None),
             )
             .first()
         )
         if not student:
-            user_id = user_payload.get("user_id")
             student = db.query(StudentModel).filter(StudentModel.user_id == user_id, StudentModel.deleted_at.is_(None)).first()
             if not student and user_payload.get("identifier"):
                 student = db.query(StudentModel).filter(StudentModel.nis == user_payload.get("identifier"), StudentModel.deleted_at.is_(None)).first()
@@ -1317,25 +1322,40 @@ class AttendanceService:
                 "Wajah tidak terdeteksi oleh kamera. Hadapkan wajah Anda secara langsung ke kamera dengan pencahayaan memadai."
             )
 
+        def _face_box(face_dict: Dict[str, Any]) -> Tuple[int, int, int]:
+            fa = face_dict.get("facial_area") or {}
+            fw = int(fa.get("w", fa.get("width", 0)) or 0)
+            fh = int(fa.get("h", fa.get("height", 0)) or 0)
+            return fw, fh, fw * fh
+
         valid_detected = [
             f
             for f in extract_res
             if isinstance(f, dict)
-            and int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0) > 10
-            and int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0) > 10
+            and _face_box(f)[0] >= 65
+            and _face_box(f)[1] >= 65
+            and (f.get("confidence") is None or float(f.get("confidence", 1.0)) >= 0.70)
         ]
         if not valid_detected:
             raise ValueError(
                 "Wajah tidak terdeteksi dengan jelas di kamera. Pastikan wajah tidak tertutup masker atau bayangan gelap."
             )
+        if len(valid_detected) > 1:
+            valid_detected.sort(key=lambda f: _face_box(f)[2], reverse=True)
+            main_area = max(1, _face_box(valid_detected[0])[2])
+            significant_others = [
+                f
+                for f in valid_detected[1:]
+                if _face_box(f)[2] >= main_area * 0.45
+                and (f.get("confidence") is None or float(f.get("confidence", 1.0)) >= 0.75)
+            ]
+            if significant_others:
+                raise ValueError(
+                    "Terdeteksi lebih dari 1 wajah di kamera. Pastikan hanya wajah Anda sendiri yang berada di depan kamera saat melakukan presensi."
+                )
+            valid_detected = [valid_detected[0]]
 
-        return max(
-            valid_detected,
-            key=lambda f: (
-                int((f.get("facial_area") or {}).get("w", (f.get("facial_area") or {}).get("width", 0)) or 0)
-                * int((f.get("facial_area") or {}).get("h", (f.get("facial_area") or {}).get("height", 0)) or 0)
-            ),
-        )
+        return valid_detected[0]
 
     def _detect_screen_bezel_spoof(self, img_path: str, facial_area: Dict[str, Any]) -> bool:
         """Deteksi bingkai layar HP/tablet persegi panjang atau garis tepi bezel gelap di sekitar wajah."""
@@ -1549,6 +1569,7 @@ class AttendanceService:
 
         if is_student_user:
             # Siswa login mandiri yang melakukan scan QR barcode guru
+            current_user_id = user_payload.get("sub") or user_payload.get("user_id")
             student = (
                 db.query(StudentModel)
                 .join(
@@ -1557,7 +1578,7 @@ class AttendanceService:
                 )
                 .filter(
                     class_student_association.c.id_class == payload.id_class,
-                    StudentModel.user_id == user_payload.get("user_id"),
+                    StudentModel.user_id == current_user_id,
                     StudentModel.deleted_at.is_(None),
                 )
                 .first()
@@ -1673,6 +1694,34 @@ class AttendanceService:
 
         student_name = f"{student.first_name} {student.last_name or ''}".strip()
         settings = self.get_user_settings(db, user_payload)
+        if settings.get("school_latitude") is None or settings.get("school_longitude") is None:
+            school_setting = None
+            if is_student_user and "session_obj" in locals() and session_obj and getattr(session_obj, "opened_by", None):
+                school_setting = (
+                    db.query(AttendanceSettingModel)
+                    .filter(
+                        AttendanceSettingModel.user_id == session_obj.opened_by,
+                        AttendanceSettingModel.school_latitude.isnot(None),
+                        AttendanceSettingModel.school_longitude.isnot(None),
+                    )
+                    .first()
+                )
+            if not school_setting:
+                school_setting = (
+                    db.query(AttendanceSettingModel)
+                    .filter(
+                        AttendanceSettingModel.school_latitude.isnot(None),
+                        AttendanceSettingModel.school_longitude.isnot(None),
+                    )
+                    .order_by(AttendanceSettingModel.updated_at.desc())
+                    .first()
+                )
+            if school_setting:
+                settings["school_latitude"] = school_setting.school_latitude
+                settings["school_longitude"] = school_setting.school_longitude
+                settings["max_radius_meters"] = school_setting.max_radius_meters
+                settings["use_geolocation"] = bool(school_setting.use_geolocation)
+                settings["use_face_verification"] = bool(school_setting.use_face_verification)
 
         # 1. Geolocation Check (jika aktif)
         geo_verified = False
@@ -1739,6 +1788,7 @@ class AttendanceService:
 
             tmp_path = None
             liveness_path = None
+            main_face_crop_path = None
             try:
                 img_bytes = base64.b64decode(b64_data)
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
@@ -1777,12 +1827,24 @@ class AttendanceService:
                             "Posisi wajah terlalu dekat dengan kamera. Jauhkan wajah (±40–50 cm) "
                             "agar seluruh wajah dan area sekitar terlihat jelas di dalam bingkai."
                         )
+                    if _fh < _ih * 0.18 or _fw < _iw * 0.14:
+                        raise ValueError(
+                            "Posisi wajah terlalu jauh dari kamera. Dekatkan wajah (±40–50 cm) "
+                            "agar pas di dalam bingkai oval dan wajah terlihat jelas."
+                        )
 
                 is_real = main_detected.get("is_real")
                 score_val = main_detected.get("antispoof_score")
                 antispoof_score = float(score_val) if score_val is not None else 1.0
 
-                if is_real is False or antispoof_score < 0.72:
+                # Pada DeepFace MiniFASNet, antispoof_score adalah confidence kelas prediksi:
+                # saat is_real=False, skor 0.50-0.81 sering muncul pada webcam redup/backlight.
+                # Tolak jika is_real=False dengan confidence kuat (>= 0.82), atau is_real=True tapi skor < 0.55.
+                is_spoof_rejected = (
+                    (is_real is False and antispoof_score >= 0.82)
+                    or (is_real is not False and antispoof_score < 0.55)
+                )
+                if is_spoof_rejected:
                     raise ValueError(
                         f"Presensi ditolak! Terdeteksi manipulasi/wajah palsu (Anti-Spoofing FAKE: skor {antispoof_score:.2f}). "
                         "Dilarang menggunakan foto cetak, foto pada layar HP lain, atau manipulasi gambar. "
@@ -1815,24 +1877,53 @@ class AttendanceService:
                 antispoof_verified = True
 
                 # Langkah B: Verifikasi Kemiripan Wajah (DeepFace Verify)
-                # Gunakan ArcFace (lebih akurat untuk wajah Asia) dengan threshold longgar
-                # karena foto selfie kamera vs foto profil berbeda kualitas & sudut.
-                # ArcFace cosine threshold default = 0.68; kita pakai 0.75 agar toleran.
-                FACE_DISTANCE_THRESHOLD = 0.75
-                verify_res = DeepFace.verify(
-                    img1_path=tmp_path,
-                    img2_path=ref_path,
-                    model_name="ArcFace",
-                    detector_backend="yunet",
-                    enforce_detection=False,
-                    distance_metric="cosine",
-                )
+                # Potong (crop) hanya wajah utama yang lolos anti-spoofing agar tidak tertukar
+                # dengan wajah lain di latar belakang, lalu cocokkan dengan foto profil siswa.
+                verify_input_path = tmp_path
+                if _img_chk is not None:
+                    _fa_crop = main_detected.get("facial_area") or {}
+                    _cx = int(_fa_crop.get("x", 0) or 0)
+                    _cy = int(_fa_crop.get("y", 0) or 0)
+                    _cw = int(_fa_crop.get("w", _fa_crop.get("width", 0)) or 0)
+                    _ch = int(_fa_crop.get("h", _fa_crop.get("height", 0)) or 0)
+                    if _cw > 0 and _ch > 0:
+                        _ih_c, _iw_c = _img_chk.shape[:2]
+                        _pad_x = int(_cw * 0.25)
+                        _pad_y = int(_ch * 0.25)
+                        _x1 = max(0, _cx - _pad_x)
+                        _y1 = max(0, _cy - _pad_y)
+                        _x2 = min(_iw_c, _cx + _cw + _pad_x)
+                        _y2 = min(_ih_c, _cy + _ch + _pad_y)
+                        _cropped = _img_chk[_y1:_y2, _x1:_x2]
+                        if _cropped.size > 0:
+                            with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp_c:
+                                main_face_crop_path = tmp_c.name
+                            _cv2_chk.imwrite(main_face_crop_path, _cropped)
+                            verify_input_path = main_face_crop_path
+
+                FACE_DISTANCE_THRESHOLD = 0.60
+                try:
+                    verify_res = DeepFace.verify(
+                        img1_path=verify_input_path,
+                        img2_path=ref_path,
+                        model_name="ArcFace",
+                        detector_backend="yunet",
+                        enforce_detection=True,
+                        distance_metric="cosine",
+                        align=True,
+                    )
+                except ValueError:
+                    raise ValueError(
+                        f"Verifikasi wajah gagal: wajah tidak terdeteksi dengan jelas pada foto kamera atau foto profil {student_name}."
+                    )
+
                 face_distance = float(verify_res.get("distance", 1.0))
-                if face_distance > FACE_DISTANCE_THRESHOLD:
+                is_verified = bool(verify_res.get("verified", False))
+                if not is_verified or face_distance > FACE_DISTANCE_THRESHOLD:
                     raise ValueError(
                         f"Verifikasi wajah gagal: wajah kamera tidak cocok dengan foto profil siswa {student_name} "
-                        f"(skor kemiripan: {face_distance:.3f}, batas: {FACE_DISTANCE_THRESHOLD}). "
-                        f"Pastikan wajah terlihat jelas, pencahayaan cukup, dan kamera menghadap wajah Anda."
+                        f"(jarak kemiripan: {face_distance:.3f}, batas maksimal: {FACE_DISTANCE_THRESHOLD}). "
+                        f"Pastikan Anda menggunakan akun Anda sendiri, wajah terlihat jelas, dan pencahayaan cukup."
                     )
                 face_verified = True
             except ValueError:
@@ -1842,7 +1933,7 @@ class AttendanceService:
                     f"Gagal memverifikasi wajah dengan DeepFace: {str(df_err)}"
                 )
             finally:
-                for p in (tmp_path, liveness_path):
+                for p in (tmp_path, liveness_path, main_face_crop_path):
                     if p and os.path.exists(p):
                         try:
                             os.remove(p)
@@ -2031,7 +2122,7 @@ class AttendanceService:
             subject_name=payload.subject_name,
         )
         parsed_date = datetime.strptime(payload.date, "%Y-%m-%d").date()
-        user_id = user_payload.get("user_id") if user_payload else None
+        user_id = (user_payload.get("sub") or user_payload.get("user_id")) if user_payload else None
 
         if not session_obj:
             session_obj = AttendanceSessionModel(

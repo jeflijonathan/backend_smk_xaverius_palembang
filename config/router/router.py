@@ -175,6 +175,9 @@ class Router:
         from domains.attendance.attendance_controller import StudentAttendanceController
         self.app.include_router(StudentAttendanceController.get_router(), prefix="/api")
 
+        from domains.dailyAttendance.daily_attendance_controller import DailyAttendanceController
+        self.app.include_router(DailyAttendanceController.get_router(), prefix="/api")
+
         from fastapi.staticfiles import StaticFiles
         import os
         os.makedirs("uploads", exist_ok=True)

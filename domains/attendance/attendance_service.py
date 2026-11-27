@@ -563,7 +563,13 @@ class AttendanceService:
                                 cell = cells.get(str(d))
                                 if not cell or not cell.get("valid"):
                                     continue
-                                if not cell.get("is_effective", True):
+                                cell_type = str(cell.get("type") or "").lower()
+                                if (
+                                    not cell.get("is_effective", True)
+                                    or cell_type.startswith("holiday_")
+                                    or cell_type.startswith("weekend_")
+                                    or cell_type == "disabled"
+                                ):
                                     continue
                                 cur_d = date_type(int(m_year), int(m_num), d)
                                 if cur_d not in seen_dates:

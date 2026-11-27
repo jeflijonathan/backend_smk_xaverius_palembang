@@ -918,7 +918,7 @@ class AttendanceService:
                 pct = 100.0
 
             data["percentage"] = pct
-            data["is_below_threshold"] = (pct < 75.0 and completed > 0)
+            data["is_below_threshold"] = (pct < 95.0 and completed > 0)
             if data["is_below_threshold"]:
                 below_threshold_count += 1
 
@@ -951,7 +951,7 @@ class AttendanceService:
                 "total_completed": total_completed_all,
                 "subjects_below_75": below_threshold_count,
                 "total_subjects": len(subject_list),
-                "threshold": 75.0,
+                "threshold": 95.0,
             },
             "point_rules": {
                 "HADIR": 1.0,
@@ -1156,6 +1156,19 @@ class AttendanceService:
             payload.teacher_name = employee.formatted_name
 
         saved = self.repository.save_batch_attendance(db, payload)
+
+        # Simpan juga keterangan agenda mengajar jika dikirim
+        if payload.teaching_agenda is not None:
+            self._upsert_session_agenda(
+                db,
+                id_school_information=payload.id_school_information,
+                id_class=payload.id_class,
+                date_str=payload.date,
+                jp=payload.jp,
+                subject_name=payload.subject_name,
+                teaching_agenda=payload.teaching_agenda,
+            )
+
         return {
             "saved_count": len(saved),
             "date": payload.date,
@@ -1878,9 +1891,18 @@ class AttendanceService:
 
     def _ensure_session_table(self, db: Session) -> None:
         try:
-            AttendanceSessionModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+            bind = db.get_bind()
+            AttendanceSessionModel.__table__.create(bind=bind, checkfirst=True)
+            from sqlalchemy import inspect as sqla_inspect, text as sqla_text
+            cols = [c["name"] for c in sqla_inspect(bind).get_columns("attendance_sessions")]
+            if "teaching_agenda" not in cols:
+                db.execute(sqla_text("ALTER TABLE attendance_sessions ADD COLUMN teaching_agenda TEXT"))
+                db.commit()
         except Exception:
-            pass
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
     def _get_attendance_session_record(
         self,
@@ -1920,10 +1942,67 @@ class AttendanceService:
             return {
                 "status": "BELUM_DIBUKA",
                 "session_token": None,
+                "teaching_agenda": "",
             }
         return {
             "status": session_obj.status,
             "session_token": session_obj.session_token if session_obj.status == "DIBUKA" else None,
+            "teaching_agenda": session_obj.teaching_agenda or "",
+        }
+
+    def _upsert_session_agenda(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        date_str: str,
+        jp: Optional[str],
+        subject_name: Optional[str],
+        teaching_agenda: str,
+    ) -> AttendanceSessionModel:
+        self._ensure_session_table(db)
+        session_obj = self._get_attendance_session_record(
+            db,
+            id_school_information=id_school_information,
+            id_class=id_class,
+            date_str=date_str,
+            jp=jp,
+            subject_name=subject_name,
+        )
+        parsed_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        if not session_obj:
+            session_obj = AttendanceSessionModel(
+                id_school_information=id_school_information,
+                id_class=id_class,
+                date=parsed_date,
+                jp=str(jp) if jp is not None else None,
+                subject_name=subject_name,
+                status="BELUM_DIBUKA",
+            )
+            db.add(session_obj)
+        session_obj.teaching_agenda = teaching_agenda
+        db.commit()
+        db.refresh(session_obj)
+        return session_obj
+
+    def update_attendance_session_agenda(
+        self,
+        db: Session,
+        payload,
+    ) -> Dict[str, Any]:
+        session_obj = self._upsert_session_agenda(
+            db,
+            id_school_information=payload.id_school_information,
+            id_class=payload.id_class,
+            date_str=payload.date,
+            jp=payload.jp,
+            subject_name=payload.subject_name,
+            teaching_agenda=payload.teaching_agenda or "",
+        )
+        return {
+            "status": session_obj.status,
+            "session_token": session_obj.session_token if session_obj.status == "DIBUKA" else None,
+            "teaching_agenda": session_obj.teaching_agenda or "",
         }
 
     def update_attendance_session_status(
@@ -1972,4 +2051,5 @@ class AttendanceService:
         return {
             "status": session_obj.status,
             "session_token": session_obj.session_token if session_obj.status == "DIBUKA" else None,
+            "teaching_agenda": session_obj.teaching_agenda or "",
         }

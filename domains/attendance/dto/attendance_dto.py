@@ -18,6 +18,7 @@ class BatchStudentAttendanceCreateDto(BaseModel):
     day: str = Field(description="Senin, Selasa, etc.")
     jp: Optional[str] = None
     time_range: Optional[str] = None
+    teaching_agenda: Optional[str] = None
     attendances: List[StudentAttendanceItemDto]
 
 
@@ -64,6 +65,22 @@ class ScanAttendanceDto(BaseModel):
         return str(v)
 
 
+class AttendanceSessionAgendaDto(BaseModel):
+    id_school_information: str
+    id_class: str
+    date: str
+    jp: Optional[str] = None
+    subject_name: Optional[str] = None
+    teaching_agenda: str = ""
+
+    @field_validator("jp", mode="before")
+    @classmethod
+    def coerce_jp_to_str(cls, v: Union[str, int, None]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v)
+
+
 class AttendanceSessionActionDto(BaseModel):
     id_school_information: str
     id_class: str
@@ -71,6 +88,22 @@ class AttendanceSessionActionDto(BaseModel):
     jp: Optional[str] = None
     subject_name: Optional[str] = None
     action: str = Field(description="OPEN atau CLOSE")
+
+    @field_validator("jp", mode="before")
+    @classmethod
+    def coerce_jp_to_str(cls, v: Union[str, int, None]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v)
+
+
+class AttendanceSessionAgendaDto(BaseModel):
+    id_school_information: str
+    id_class: str
+    date: str
+    jp: Optional[str] = None
+    subject_name: Optional[str] = None
+    teaching_agenda: str = ""
 
     @field_validator("jp", mode="before")
     @classmethod

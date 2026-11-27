@@ -9,6 +9,7 @@ from domains.attendance.dto.attendance_dto import (
     AttendanceSettingUpdateDto,
     ScanAttendanceDto,
     AttendanceSessionActionDto,
+    AttendanceSessionAgendaDto,
 )
 from domains.auth.auth_middleware import require_roles, get_current_user_payload
 
@@ -347,6 +348,24 @@ class StudentAttendanceController(
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.put(
+            "/session-agenda",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
+        def update_session_agenda(
+            payload: AttendanceSessionAgendaDto,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _attendance_service.update_attendance_session_agenda(db, payload=payload)
+                return cls.handle_success(
+                    data=res,
+                    message="Keterangan agenda mengajar berhasil disimpan.",
+                )
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

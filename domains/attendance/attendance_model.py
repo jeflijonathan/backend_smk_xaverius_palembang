@@ -112,3 +112,4 @@ class AttendanceSessionModel(Base, Timestamps):
     status = Column(String(30), default="BELUM_DIBUKA", nullable=False)
     session_token = Column(String(100), nullable=True)
     opened_by = Column(String(36), nullable=True)
+    teaching_agenda = Column(Text, nullable=True)

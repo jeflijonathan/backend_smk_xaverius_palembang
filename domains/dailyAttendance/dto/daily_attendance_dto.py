@@ -15,3 +15,40 @@ class BatchDailyAttendanceCreateDto(BaseModel):
     day: str = Field(description="Senin, Selasa, dst.")
     semester: Optional[str] = None
     attendances: List[DailyAttendanceItemDto]
+
+
+class LetterTypeCreateDto(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    attendance_status: str = Field(default="IZIN", description="IZIN atau SAKIT")
+
+
+class LetterTypeToggleDto(BaseModel):
+    is_active: bool
+
+
+class LeaveLetterCreateDto(BaseModel):
+    id_school_information: str
+    id_class: Optional[str] = None
+    id_student: Optional[str] = None
+    id_letter_type: str
+    start_date: str = Field(description="Format YYYY-MM-DD")
+    end_date: str = Field(description="Format YYYY-MM-DD")
+    reason: str = Field(min_length=1)
+    proof_file_id: Optional[str] = None
+    proof_file_url: Optional[str] = None
+
+
+class LeaveLetterVerifyDto(BaseModel):
+    action: str = Field(description="Dikonfirmasi atau Ditolak")
+    rejection_reason: Optional[str] = None
+
+
+class LeaveLetterUpdateDto(BaseModel):
+    id_letter_type: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    reason: Optional[str] = None
+    status: Optional[str] = Field(default=None, description="Menunggu, Dikonfirmasi, Ditolak, atau Dibatalkan")
+    rejection_reason: Optional[str] = None
+    proof_file_id: Optional[str] = None
+    proof_file_url: Optional[str] = None

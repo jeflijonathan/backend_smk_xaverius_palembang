@@ -121,6 +121,7 @@ class UploadFileController(BaseController, prefix="/upload", tags=["Upload"]):
                     path=file_path,
                     media_type=file_record.mime_type,
                     filename=file_record.original_name,
+                    content_disposition_type="inline",
                 )
             except Exception as e:
                 import traceback

@@ -4,16 +4,65 @@ from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController
 from domains.dailyAttendance.daily_attendance_service import DailyAttendanceService
-from domains.dailyAttendance.dto.daily_attendance_dto import BatchDailyAttendanceCreateDto
+from domains.dailyAttendance.dto.daily_attendance_dto import (
+    BatchDailyAttendanceCreateDto,
+    LetterTypeCreateDto,
+    LetterTypeToggleDto,
+    LeaveLetterCreateDto,
+    LeaveLetterVerifyDto,
+    LeaveLetterUpdateDto,
+)
 from domains.auth.auth_middleware import require_roles, get_current_user_payload
 
 _daily_service = DailyAttendanceService()
 
-DAILY_ATTENDANCE_ROLES = [
+DAILY_ATTENDANCE_VIEW_ROLES = [
+    "siswa",
+    "student",
     "pengurus_kelas",
     "guru_piket",
     "wali_kelas",
     "walikelas",
+    "guru",
+    "teacher",
+    "kurikulum",
+    "kesiswaan",
+    "kepala_sekolah",
+    "admin",
+    "superadmin",
+    "tu",
+]
+
+DAILY_ATTENDANCE_EDIT_ROLES = [
+    "pengurus_kelas",
+    "guru_piket",
+    "wali_kelas",
+    "walikelas",
+    "kurikulum",
+    "kesiswaan",
+    "kepala_sekolah",
+    "admin",
+    "superadmin",
+    "tu",
+]
+
+LEAVE_LETTER_SUBMIT_ROLES = [
+    "siswa",
+    "student",
+    "pengurus_kelas",
+    "guru_piket",
+    "wali_kelas",
+    "walikelas",
+    "kurikulum",
+    "kesiswaan",
+    "kepala_sekolah",
+    "admin",
+    "superadmin",
+    "tu",
+]
+
+LEAVE_LETTER_VERIFY_ROLES = [
+    "guru_piket",
     "kurikulum",
     "kesiswaan",
     "kepala_sekolah",
@@ -31,7 +80,7 @@ class DailyAttendanceController(
         @cls.router.get(
             "/meetings",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_ROLES))],
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
         )
         def get_daily_meetings(
             id_school_information: str = Query(...),
@@ -56,7 +105,7 @@ class DailyAttendanceController(
         @cls.router.get(
             "/sheet",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_ROLES))],
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
         )
         def get_daily_sheet(
             id_school_information: str = Query(...),
@@ -85,7 +134,7 @@ class DailyAttendanceController(
         @cls.router.post(
             "/batch",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_ROLES))],
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_EDIT_ROLES))],
         )
         def save_batch_daily_attendance(
             payload: BatchDailyAttendanceCreateDto,
@@ -108,7 +157,7 @@ class DailyAttendanceController(
         @cls.router.get(
             "/monthly-ledger",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_ROLES))],
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
         )
         def get_monthly_ledger(
             id_school_information: str = Query(...),
@@ -131,6 +180,177 @@ class DailyAttendanceController(
                     data=data,
                     message="Buku induk kehadiran bulanan berhasil diambil.",
                 )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/letter-types",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+        )
+        def get_letter_types(include_inactive: bool = Query(False)):
+            from config.database.db import SessionLocal
+            db = SessionLocal()
+            try:
+                data = _daily_service.get_letter_types(db, include_inactive=include_inactive)
+                return cls.handle_success(data=data, message="Daftar jenis surat berhasil diambil.")
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+            finally:
+                db.close()
+
+        @cls.router.post(
+            "/letter-types",
+            status_code=status.HTTP_201_CREATED,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_VERIFY_ROLES))],
+        )
+        def create_letter_type(
+            payload: LetterTypeCreateDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.create_letter_type(db, payload, user_payload)
+                return cls.handle_success(data=data, message="Jenis surat baru berhasil ditambahkan.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.patch(
+            "/letter-types/{id_letter_type}/toggle",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_VERIFY_ROLES))],
+        )
+        def toggle_letter_type(
+            id_letter_type: str,
+            payload: LetterTypeToggleDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.toggle_letter_type(db, id_letter_type, payload.is_active, user_payload)
+                return cls.handle_success(data=data, message="Status jenis surat berhasil diperbarui.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/leave-letters/form-context",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+        )
+        def get_leave_form_context(
+            id_school_information: str = Query(...),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.get_leave_form_context(db, id_school_information, user_payload)
+                return cls.handle_success(data=data, message="Konteks form surat izin berhasil diambil.")
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/leave-letters",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+        )
+        def get_leave_letters(
+            id_school_information: str = Query(...),
+            id_class: Optional[str] = Query(None),
+            status_filter: Optional[str] = Query(None, alias="status"),
+            date_filter: Optional[str] = Query(None, alias="date"),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.get_leave_letters(
+                    db,
+                    id_school_information=id_school_information,
+                    user_payload=user_payload,
+                    id_class=id_class,
+                    status_filter=status_filter,
+                    date_filter=date_filter,
+                )
+                return cls.handle_success(data=data, message="Daftar surat izin berhasil diambil.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post(
+            "/leave-letters",
+            status_code=status.HTTP_201_CREATED,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_SUBMIT_ROLES))],
+        )
+        def create_leave_letter(
+            payload: LeaveLetterCreateDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.create_leave_letter(db, payload, user_payload)
+                return cls.handle_success(data=data, message="Surat izin berhasil diajukan (Menunggu konfirmasi Guru Piket).")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post(
+            "/leave-letters/{id_leave_letter}/cancel",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_SUBMIT_ROLES))],
+        )
+        def cancel_leave_letter(
+            id_leave_letter: str,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.cancel_leave_letter(db, id_leave_letter, user_payload)
+                return cls.handle_success(data=data, message="Surat izin berhasil dibatalkan.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post(
+            "/leave-letters/{id_leave_letter}/verify",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_VERIFY_ROLES))],
+        )
+        def verify_leave_letter(
+            id_leave_letter: str,
+            payload: LeaveLetterVerifyDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.verify_leave_letter(db, id_leave_letter, payload, user_payload)
+                return cls.handle_success(data=data, message=f"Surat izin berhasil {data['status'].lower()}.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.put(
+            "/leave-letters/{id_leave_letter}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_VERIFY_ROLES))],
+        )
+        def update_leave_letter(
+            id_leave_letter: str,
+            payload: LeaveLetterUpdateDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.update_leave_letter(db, id_leave_letter, payload, user_payload)
+                return cls.handle_success(data=data, message="Surat izin berhasil diperbarui oleh Guru Piket.")
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as error:

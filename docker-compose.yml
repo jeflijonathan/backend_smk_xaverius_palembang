@@ -30,12 +30,20 @@ services:
     environment:
       # Override DB_HOST to point to the 'db' service inside Docker network
       DB_HOST: db
+      # Optimasi thread CPU untuk mesin 2-core agar tidak terjadi thread thrashing
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      TF_NUM_INTRAOP_THREADS: "1"
+      TF_NUM_INTEROP_THREADS: "1"
+      TORCH_NUM_THREADS: "1"
     ports:
       - "${BE_PORT:-3000}:3000"
     volumes:
       - .:/app
       - /app/uploads
-    command: uvicorn main:app --host 0.0.0.0 --port 3000 --reload
+    command: uvicorn main:app --host 0.0.0.0 --port 3000 --workers 2
     depends_on:
       db:
         condition: service_healthy

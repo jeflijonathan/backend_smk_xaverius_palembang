@@ -2,7 +2,7 @@ from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import select, or_, asc, desc, func
 from common.base.baseMysql import BaseMySQLService
-from domains.classes.class_model import ClassModel
+from domains.classes.class_model import ClassModel, ClassDetailModel
 
 
 class ClassRepository(BaseMySQLService[ClassModel]):
@@ -22,6 +22,8 @@ class ClassRepository(BaseMySQLService[ClassModel]):
             joinedload(ClassModel.major),
             joinedload(ClassModel.class_guardian),
             joinedload(ClassModel.school_information),
+            joinedload(ClassModel.details).joinedload(ClassDetailModel.class_guardian),
+            joinedload(ClassModel.details).joinedload(ClassDetailModel.school_information),
         ]
 
         stmt = select(ClassModel)
@@ -30,7 +32,14 @@ class ClassRepository(BaseMySQLService[ClassModel]):
 
         if where:
             for k, v in where.items():
-                if hasattr(ClassModel, k) and v is not None:
+                if k == "id_school_information" and v is not None:
+                    stmt = stmt.where(
+                        or_(
+                            ClassModel.id_school_information == v,
+                            ClassModel.details.any(ClassDetailModel.id_school_information == v),
+                        )
+                    )
+                elif hasattr(ClassModel, k) and v is not None:
                     stmt = stmt.where(getattr(ClassModel, k) == v)
 
         if search and search.strip():
@@ -70,7 +79,14 @@ class ClassRepository(BaseMySQLService[ClassModel]):
 
         if where:
             for k, v in where.items():
-                if hasattr(ClassModel, k) and v is not None:
+                if k == "id_school_information" and v is not None:
+                    stmt = stmt.where(
+                        or_(
+                            ClassModel.id_school_information == v,
+                            ClassModel.details.any(ClassDetailModel.id_school_information == v),
+                        )
+                    )
+                elif hasattr(ClassModel, k) and v is not None:
                     stmt = stmt.where(getattr(ClassModel, k) == v)
 
         if search and search.strip():
@@ -89,6 +105,8 @@ class ClassRepository(BaseMySQLService[ClassModel]):
             joinedload(ClassModel.major),
             joinedload(ClassModel.class_guardian),
             joinedload(ClassModel.school_information),
+            joinedload(ClassModel.details).joinedload(ClassDetailModel.class_guardian),
+            joinedload(ClassModel.details).joinedload(ClassDetailModel.school_information),
         ]
         stmt = select(ClassModel).where(ClassModel.id_class == id_class)
         for opt in options:

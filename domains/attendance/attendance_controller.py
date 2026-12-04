@@ -213,6 +213,35 @@ class StudentAttendanceController(
                 cls.handle_error(detail=str(error))
 
         @cls.router.get(
+            "/class-subject-matrix",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
+        def get_class_subject_matrix(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            subject_name: str = Query(...),
+            semester: Optional[str] = Query(None),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _attendance_service.get_class_subject_meeting_matrix(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    subject_name=subject_name,
+                    semester=semester,
+                    user_payload=user_payload,
+                )
+                return cls.handle_success(
+                    data=res,
+                    message="Class subject attendance matrix retrieved successfully",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
             "/student-matrix",
             status_code=status.HTTP_200_OK,
             dependencies=[Depends(require_roles(ALL_ATTENDANCE_ROLES))],

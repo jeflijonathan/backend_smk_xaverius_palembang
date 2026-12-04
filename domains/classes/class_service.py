@@ -2,8 +2,8 @@ from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from domains.classes.class_repository import ClassRepository
-from domains.classes.class_model import ClassModel
-from domains.classes.dto.class_dto import ClassCreate, ClassUpdate
+from domains.classes.class_model import ClassModel, ClassDetailModel
+from domains.classes.dto.class_dto import ClassCreate, ClassUpdate, ClassDetailCreate
 
 
 class ClassService:
@@ -49,6 +49,22 @@ class ClassService:
         if not guardian_id:
             return
 
+        # Cek di detail_kelas terlebih dahulu (berdasarkan periode)
+        if school_info_id:
+            det_stmt = select(ClassDetailModel).where(
+                ClassDetailModel.id_class_guardian == guardian_id,
+                ClassDetailModel.id_school_information == school_info_id,
+            )
+            if exclude_class_id:
+                det_stmt = det_stmt.where(ClassDetailModel.id_class != exclude_class_id)
+            existing_det = db.scalars(det_stmt).first()
+            if existing_det:
+                cls_obj = db.query(ClassModel).filter(ClassModel.id_class == existing_det.id_class).first()
+                class_name = (cls_obj.name or cls_obj.kelas) if cls_obj else "lain"
+                raise ValueError(
+                    f"Guru ini sudah menjadi wali kelas untuk kelas '{class_name}'. Setiap guru hanya dapat menjadi wali kelas untuk 1 kelas."
+                )
+
         stmt = select(ClassModel).where(ClassModel.id_class_guardian == guardian_id)
         if school_info_id:
             stmt = stmt.where(ClassModel.id_school_information == school_info_id)
@@ -62,6 +78,36 @@ class ClassService:
                 f"Guru ini sudah menjadi wali kelas untuk kelas '{class_name}'. Setiap guru hanya dapat menjadi wali kelas untuk 1 kelas."
             )
 
+    def _upsert_class_detail(
+        self,
+        db: Session,
+        id_class: str,
+        id_school_information: Optional[str],
+        id_class_guardian: Optional[str],
+    ) -> Optional[ClassDetailModel]:
+        if not id_school_information:
+            return None
+        det = (
+            db.query(ClassDetailModel)
+            .filter(
+                ClassDetailModel.id_class == id_class,
+                ClassDetailModel.id_school_information == id_school_information,
+            )
+            .first()
+        )
+        if det:
+            det.id_class_guardian = id_class_guardian
+        else:
+            det = ClassDetailModel(
+                id_class=id_class,
+                id_school_information=id_school_information,
+                id_class_guardian=id_class_guardian,
+            )
+            db.add(det)
+        db.commit()
+        db.refresh(det)
+        return det
+
     def create(self, db: Session, data: ClassCreate):
         payload = data.dict()
         if not payload.get("name") and payload.get("kelas"):
@@ -69,24 +115,62 @@ class ClassService:
         elif not payload.get("kelas") and payload.get("name"):
             payload["kelas"] = payload.get("name")
 
+        # Cek apakah master kelas (name, kelas, id_major) sudah ada agar tidak duplikasi
+        existing_master = (
+            db.query(ClassModel)
+            .filter(
+                ClassModel.name.ilike((payload.get("name") or "").strip()),
+                ClassModel.id_major == payload.get("id_major"),
+                ClassModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+
         self._validate_unique_guardian(
             db,
             guardian_id=payload.get("id_class_guardian"),
             school_info_id=payload.get("id_school_information"),
+            exclude_class_id=existing_master.id_class if existing_master else None,
         )
 
-        return self.repo.create(db, payload)
+        if existing_master:
+            # Jangan buat duplikat di table classes; cukup tambahkan/update detail_kelas untuk periode ini
+            self._upsert_class_detail(
+                db,
+                id_class=existing_master.id_class,
+                id_school_information=payload.get("id_school_information"),
+                id_class_guardian=payload.get("id_class_guardian"),
+            )
+            if payload.get("id_class_guardian") is not None:
+                existing_master.id_class_guardian = payload.get("id_class_guardian")
+            if payload.get("id_school_information") is not None:
+                existing_master.id_school_information = payload.get("id_school_information")
+            if payload.get("floor") is not None:
+                existing_master.floor = payload.get("floor")
+            db.commit()
+            return self.get_by_id(db, existing_master.id_class)
+
+        created = self.repo.create(db, payload)
+        if created and payload.get("id_school_information"):
+            self._upsert_class_detail(
+                db,
+                id_class=created.id_class,
+                id_school_information=payload.get("id_school_information"),
+                id_class_guardian=payload.get("id_class_guardian"),
+            )
+        return self.get_by_id(db, created.id_class) if created else created
 
     def update(self, db: Session, id_class: str, data: ClassUpdate):
         payload = data.dict(exclude_unset=True)
         if "kelas" in payload and not payload.get("name"):
             payload["name"] = payload.get("kelas")
 
+        existing_class = self.get_by_id(db, id_class)
+        school_info_id = payload.get("id_school_information") or (
+            existing_class.id_school_information if existing_class else None
+        )
+
         if "id_class_guardian" in payload:
-            existing_class = self.get_by_id(db, id_class)
-            school_info_id = payload.get("id_school_information") or (
-                existing_class.id_school_information if existing_class else None
-            )
             self._validate_unique_guardian(
                 db,
                 guardian_id=payload.get("id_class_guardian"),
@@ -94,7 +178,45 @@ class ClassService:
                 exclude_class_id=id_class,
             )
 
-        return self.repo.update(db, {"id_class": id_class}, payload)
+        updated = self.repo.update(db, {"id_class": id_class}, payload)
+        if updated and school_info_id and ("id_class_guardian" in payload or "id_school_information" in payload):
+            guardian_id = payload.get("id_class_guardian") if "id_class_guardian" in payload else updated.id_class_guardian
+            self._upsert_class_detail(
+                db,
+                id_class=id_class,
+                id_school_information=school_info_id,
+                id_class_guardian=guardian_id,
+            )
+        return self.get_by_id(db, id_class) if updated else updated
+
+    def get_details(self, db: Session, id_class: str) -> List[ClassDetailModel]:
+        return (
+            db.query(ClassDetailModel)
+            .filter(ClassDetailModel.id_class == id_class)
+            .all()
+        )
+
+    def upsert_detail(self, db: Session, id_class: str, data: ClassDetailCreate) -> ClassDetailModel:
+        self._validate_unique_guardian(
+            db,
+            guardian_id=data.id_class_guardian,
+            school_info_id=data.id_school_information,
+            exclude_class_id=id_class,
+        )
+        return self._upsert_class_detail(
+            db,
+            id_class=id_class,
+            id_school_information=data.id_school_information,
+            id_class_guardian=data.id_class_guardian,
+        )
+
+    def delete_detail(self, db: Session, id_detail_kelas: str) -> bool:
+        det = db.query(ClassDetailModel).filter(ClassDetailModel.id_detail_kelas == id_detail_kelas).first()
+        if not det:
+            return False
+        db.delete(det)
+        db.commit()
+        return True
 
     def delete(self, db: Session, id_class: str):
         return self.repo.delete(db, {"id_class": id_class})

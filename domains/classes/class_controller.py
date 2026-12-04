@@ -8,6 +8,8 @@ from domains.classes.dto.class_dto import (
     ClassCreate,
     ClassUpdate,
     ClassResponse,
+    ClassDetailCreate,
+    ClassDetailResponse,
     StudentSimpleResponse,
     AddStudentsToClassDTO,
 )
@@ -182,6 +184,36 @@ class ClassController(BaseController, prefix="/classes", tags=["Classes"]):
                 return cls.handle_success(
                     data=class_obj, message="Class deleted successfully"
                 )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/{id_class}/details", status_code=status.HTTP_200_OK)
+        def get_details(id_class: str, db: Session = Depends(get_db)):
+            try:
+                items = cls._service.get_details(db, id_class)
+                data = [ClassDetailResponse.model_validate(it).model_dump() for it in items]
+                return cls.handle_success(data=data, message="Detail kelas berhasil diambil.")
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/{id_class}/details", status_code=status.HTTP_200_OK)
+        def upsert_detail(id_class: str, payload: ClassDetailCreate, db: Session = Depends(get_db)):
+            try:
+                item = cls._service.upsert_detail(db, id_class, payload)
+                data = ClassDetailResponse.model_validate(item).model_dump()
+                return cls.handle_success(data=data, message="Detail kelas (wali kelas & periode) berhasil disimpan.")
+            except ValueError as error:
+                cls.handle_error(detail=str(error), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.delete("/details/{id_detail_kelas}", status_code=status.HTTP_200_OK)
+        def delete_detail(id_detail_kelas: str, db: Session = Depends(get_db)):
+            try:
+                ok = cls._service.delete_detail(db, id_detail_kelas)
+                if not ok:
+                    cls.handle_error(detail="Detail kelas tidak ditemukan", status_code=status.HTTP_404_NOT_FOUND)
+                return cls.handle_success(data={"deleted": True}, message="Detail kelas berhasil dihapus.")
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

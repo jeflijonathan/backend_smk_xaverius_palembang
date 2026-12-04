@@ -57,6 +57,7 @@ class ClassBase(BaseModel):
     id_class_guardian: Optional[str] = None
     kelas: Optional[str] = None
     name: Optional[str] = None
+    floor: Optional[int] = None
     id_school_information: Optional[str] = None
     status: Optional[bool] = True
 
@@ -70,8 +71,28 @@ class ClassUpdate(BaseModel):
     id_class_guardian: Optional[str] = None
     kelas: Optional[str] = None
     name: Optional[str] = None
+    floor: Optional[int] = None
     id_school_information: Optional[str] = None
     status: Optional[bool] = None
+
+
+class ClassDetailCreate(BaseModel):
+    id_class_guardian: Optional[str] = None
+    id_school_information: str
+
+
+class ClassDetailResponse(BaseModel):
+    id_detail_kelas: str
+    id_class: str
+    id_class_guardian: Optional[str] = None
+    id_school_information: str
+    class_guardian: Optional[ClassGuardianSimpleResponse] = None
+    school_information: Optional[SchoolInformationSimpleResponse] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
 
 
 class ClassResponse(ClassBase):
@@ -84,6 +105,7 @@ class ClassResponse(ClassBase):
     school_information: Optional[SchoolInformationSimpleResponse] = None
     students: Optional[List[StudentSimpleResponse]] = []
     total_students: Optional[int] = 0
+    details: Optional[List[ClassDetailResponse]] = []
 
     class Config:
         from_attributes = True

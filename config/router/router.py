@@ -181,6 +181,12 @@ class Router:
         from domains.learningObjective.learning_objective_controller import LearningObjectiveController
         self.app.include_router(LearningObjectiveController.get_router(), prefix="/api")
 
+        from domains.extracurricular.extracurricular_controller import ExtracurricularController
+        self.app.include_router(ExtracurricularController.get_router(), prefix="/api")
+
+        from domains.rapor.rapor_controller import RaporController
+        self.app.include_router(RaporController.get_router(), prefix="/api")
+
         from fastapi.staticfiles import StaticFiles
         import os
         os.makedirs("uploads", exist_ok=True)

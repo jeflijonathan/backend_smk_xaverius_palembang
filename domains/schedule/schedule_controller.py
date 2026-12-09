@@ -1,4 +1,5 @@
-from fastapi import Depends, status
+from fastapi import Depends, Query, status
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController
@@ -474,6 +475,72 @@ class MatrixScheduleController(
                 return cls.handle_success(
                     data=record, message="Matrix schedule saved successfully"
                 )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/{id_school_information}/export-pdf", status_code=status.HTTP_200_OK)
+        def export_pdf(
+            id_school_information: str,
+            semester: Optional[str] = Query(None),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                pdf_bytes, filename = _service.export_matrix_pdf(db, id_school_information, semester_label=semester)
+                return Response(
+                    content=pdf_bytes,
+                    media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/{id_school_information}/export-teacher-pdf", status_code=status.HTTP_200_OK)
+        def export_teacher_pdf(
+            id_school_information: str,
+            teacher_code: int = Query(...),
+            semester: str = Query("1 (Ganjil)"),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                pdf_bytes, filename = _service.export_teacher_schedule_pdf(
+                    db,
+                    id_school_information=id_school_information,
+                    teacher_code=teacher_code,
+                    semester_label=semester,
+                )
+                return Response(
+                    content=pdf_bytes,
+                    media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/{id_school_information}/export-homeroom-pdf", status_code=status.HTTP_200_OK)
+        def export_homeroom_pdf(
+            id_school_information: str,
+            class_name: str = Query(...),
+            semester: str = Query("1 (Ganjil)"),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                pdf_bytes, filename = _service.export_homeroom_schedule_pdf(
+                    db,
+                    id_school_information=id_school_information,
+                    class_name=class_name,
+                    semester_label=semester,
+                )
+                return Response(
+                    content=pdf_bytes,
+                    media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

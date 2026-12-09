@@ -33,6 +33,21 @@ DAILY_ATTENDANCE_VIEW_ROLES = [
     "tu",
 ]
 
+BUKU_INDUK_VIEW_ROLES = [
+    "siswa",
+    "student",
+    "pengurus_kelas",
+    "guru_piket",
+    "wali_kelas",
+    "walikelas",
+    "kurikulum",
+    "kesiswaan",
+    "kepala_sekolah",
+    "admin",
+    "superadmin",
+    "tu",
+]
+
 DAILY_ATTENDANCE_EDIT_ROLES = [
     "pengurus_kelas",
     "guru_piket",
@@ -80,7 +95,7 @@ class DailyAttendanceController(
         @cls.router.get(
             "/meetings",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+            dependencies=[Depends(require_roles(BUKU_INDUK_VIEW_ROLES))],
         )
         def get_daily_meetings(
             id_school_information: str = Query(...),
@@ -105,7 +120,7 @@ class DailyAttendanceController(
         @cls.router.get(
             "/sheet",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+            dependencies=[Depends(require_roles(BUKU_INDUK_VIEW_ROLES))],
         )
         def get_daily_sheet(
             id_school_information: str = Query(...),
@@ -157,7 +172,7 @@ class DailyAttendanceController(
         @cls.router.get(
             "/monthly-ledger",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+            dependencies=[Depends(require_roles(BUKU_INDUK_VIEW_ROLES))],
         )
         def get_monthly_ledger(
             id_school_information: str = Query(...),

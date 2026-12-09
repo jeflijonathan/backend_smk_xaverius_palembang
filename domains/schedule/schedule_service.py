@@ -171,6 +171,259 @@ class ScheduleService:
             "updated_at": str(record.updated_at) if hasattr(record, "updated_at") and record.updated_at else None,
         }
 
+    def _resolve_rows_for_semester(self, matrix: Optional[Dict[str, Any]], semester_label: Optional[str]) -> list:
+        if not matrix:
+            return []
+        sem_lower = (semester_label or "").lower()
+        approval = matrix.get("approval_data") or {}
+        if isinstance(approval, str):
+            try:
+                approval = json.loads(approval)
+            except Exception:
+                approval = {}
+        sem_schedules = (approval.get("semesterSchedules") if isinstance(approval, dict) else None) or {}
+        if "genap" in sem_lower:
+            genap_rows = sem_schedules.get("Genap")
+            if isinstance(genap_rows, list) and len(genap_rows) > 0:
+                return genap_rows
+        return matrix.get("matrix_data") or []
+
+    def export_matrix_pdf(self, db: Session, id_school_information: str, semester_label: Optional[str] = None) -> tuple:
+        from domains.schoolInformation.school_information_model import SchoolInformationModel
+        from domains.employee.employee_model import EmployeeModel
+        from domains.users.user_model import UserModel
+        from domains.auth.role_model import RoleModel
+        from domains.classes.class_model import ClassModel, ClassDetailModel
+        from sqlalchemy import or_
+        from domains.schedule.schedule_pdf_exporter import generate_schedule_pdf_bytes
+
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+        school_name = (school_info.name_school if school_info else None) or "SMK XAVERIUS PALEMBANG"
+        periode = (school_info.periode if school_info else None) or "2026/2027"
+        sem_lbl = (semester_label or getattr(school_info, "semester", None) or "GANJIL").strip().upper()
+
+        matrix = self.get_matrix_by_school_info(db, id_school_information)
+        rows = self._resolve_rows_for_semester(matrix, sem_lbl)
+        if not rows:
+            raise ValueError("Jadwal pelajaran untuk periode yang dipilih belum diinput atau disimpan.")
+
+        classes = (matrix.get("classes_data") if matrix else None) or []
+        if not classes:
+            cls_objs = (
+                db.query(ClassModel)
+                .filter(
+                    ClassModel.deleted_at.is_(None),
+                    or_(
+                        ClassModel.id_school_information == id_school_information,
+                        ClassModel.details.any(ClassDetailModel.id_school_information == id_school_information),
+                    ),
+                )
+                .all()
+            )
+            classes = [{"id": c.id_class, "name": c.name, "grade": c.kelas} for c in cls_objs]
+
+        teachers = (matrix.get("teachers_data") if matrix else None) or []
+
+        # Cari nama Kepala Sekolah aktif (tanpa cap/tanda tangan)
+        headmaster_name = ""
+        try:
+            hm = (
+                db.query(EmployeeModel)
+                .join(UserModel, EmployeeModel.user_id == UserModel.id)
+                .join(UserModel.roles)
+                .filter(RoleModel.name.ilike("kepala_sekolah"), EmployeeModel.deleted_at.is_(None))
+                .first()
+            )
+            if hm:
+                headmaster_name = hm.formatted_name or f"{hm.first_name} {hm.last_name or ''}".strip()
+        except Exception:
+            headmaster_name = ""
+
+        pdf_bytes = generate_schedule_pdf_bytes(
+            school_name=school_name,
+            periode=periode,
+            semester_label=sem_lbl,
+            rows=rows,
+            classes=classes,
+            teachers=teachers,
+            headmaster_name=headmaster_name,
+        )
+        safe_periode = periode.replace("/", "-").replace(" ", "_")
+        filename = f"Jadwal_Pelajaran_{safe_periode}.pdf"
+        return pdf_bytes, filename
+
+    def export_teacher_schedule_pdf(
+        self,
+        db: Session,
+        id_school_information: str,
+        teacher_code: int,
+        semester_label: Optional[str] = None,
+    ) -> tuple:
+        from domains.schoolInformation.school_information_model import SchoolInformationModel
+        from domains.employee.employee_model import EmployeeModel
+        from domains.users.user_model import UserModel
+        from domains.auth.role_model import RoleModel
+        from domains.schedule.schedule_pdf_exporter import generate_teacher_schedule_pdf_bytes
+
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+        school_name = (school_info.name_school if school_info else None) or "SMK XAVERIUS PALEMBANG"
+        school_address = (
+            getattr(school_info, "address", None)
+            or "Jalan Betawi Raya No 1707 Sematang Borang Palembang"
+        )
+        periode = (school_info.periode if school_info else None) or "2026/2027"
+        sem_lbl = semester_label or getattr(school_info, "semester", None) or "1 (Ganjil)"
+
+        matrix = self.get_matrix_by_school_info(db, id_school_information)
+        rows = self._resolve_rows_for_semester(matrix, sem_lbl)
+        teachers = (matrix.get("teachers_data") if matrix else None) or []
+        if not rows:
+            raise ValueError("Jadwal pelajaran untuk periode yang dipilih belum diinput atau disimpan.")
+
+        teacher_obj = next(
+            (t for t in teachers if t.get("code") is not None and int(t.get("code")) == int(teacher_code)),
+            None,
+        )
+        teacher_name = (teacher_obj.get("name") if teacher_obj else None) or f"Guru #{teacher_code}"
+
+        headmaster_name = ""
+        try:
+            hm = (
+                db.query(EmployeeModel)
+                .join(UserModel, EmployeeModel.user_id == UserModel.id)
+                .join(UserModel.roles)
+                .filter(RoleModel.name.ilike("kepala_sekolah"), EmployeeModel.deleted_at.is_(None))
+                .first()
+            )
+            if hm:
+                headmaster_name = hm.formatted_name or f"{hm.first_name} {hm.last_name or ''}".strip()
+        except Exception:
+            headmaster_name = ""
+
+        pdf_bytes = generate_teacher_schedule_pdf_bytes(
+            school_name=school_name,
+            school_address=school_address,
+            periode=periode,
+            semester_label=sem_lbl,
+            teacher_name=teacher_name,
+            teacher_code=teacher_code,
+            rows=rows,
+            headmaster_name=headmaster_name,
+        )
+        safe_name = teacher_name.replace(" ", "_").replace("/", "-")
+        safe_periode = periode.replace("/", "-").replace(" ", "_")
+        filename = f"Jadwal_Mengajar_{safe_name}_{safe_periode}.pdf"
+        return pdf_bytes, filename
+
+    def export_homeroom_schedule_pdf(
+        self,
+        db: Session,
+        id_school_information: str,
+        class_name: str,
+        semester_label: Optional[str] = None,
+    ) -> tuple:
+        from domains.schoolInformation.school_information_model import SchoolInformationModel
+        from domains.employee.employee_model import EmployeeModel
+        from domains.users.user_model import UserModel
+        from domains.auth.role_model import RoleModel
+        from domains.classes.class_model import ClassModel, ClassDetailModel
+        from domains.schedule.schedule_pdf_exporter import generate_homeroom_schedule_pdf_bytes
+        from sqlalchemy import or_
+
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+        school_name = (school_info.name_school if school_info else None) or "SMK XAVERIUS PALEMBANG"
+        school_address = (
+            getattr(school_info, "address", None)
+            or "Jalan Betawi Raya No 1707 Sematang Borang Palembang"
+        )
+        periode = (school_info.periode if school_info else None) or "2026/2027"
+        sem_lbl = semester_label or getattr(school_info, "semester", None) or "1 (Ganjil)"
+
+        matrix = self.get_matrix_by_school_info(db, id_school_information)
+        rows = self._resolve_rows_for_semester(matrix, sem_lbl)
+        teachers = (matrix.get("teachers_data") if matrix else None) or []
+        if not rows:
+            raise ValueError("Jadwal pelajaran untuk periode yang dipilih belum diinput atau disimpan.")
+
+        # Cari nama Wali Kelas untuk kelas & periode ini
+        homeroom_teacher_name = "-"
+        try:
+            cls_obj = (
+                db.query(ClassModel)
+                .filter(
+                    ClassModel.deleted_at.is_(None),
+                    ClassModel.name == class_name,
+                    or_(
+                        ClassModel.id_school_information == id_school_information,
+                        ClassModel.details.any(ClassDetailModel.id_school_information == id_school_information),
+                    ),
+                )
+                .first()
+            )
+            if not cls_obj:
+                cls_obj = (
+                    db.query(ClassModel)
+                    .filter(ClassModel.deleted_at.is_(None), ClassModel.name == class_name)
+                    .first()
+                )
+            if cls_obj:
+                guardian = None
+                for det in (cls_obj.details or []):
+                    if det.id_school_information == id_school_information and det.class_guardian:
+                        guardian = det.class_guardian
+                        break
+                if not guardian:
+                    guardian = cls_obj.class_guardian
+                if guardian:
+                    homeroom_teacher_name = (
+                        getattr(guardian, "formatted_name", None)
+                        or f"{guardian.first_name} {guardian.last_name or ''}".strip()
+                    )
+        except Exception:
+            homeroom_teacher_name = "-"
+
+        headmaster_name = ""
+        try:
+            hm = (
+                db.query(EmployeeModel)
+                .join(UserModel, EmployeeModel.user_id == UserModel.id)
+                .join(UserModel.roles)
+                .filter(RoleModel.name.ilike("kepala_sekolah"), EmployeeModel.deleted_at.is_(None))
+                .first()
+            )
+            if hm:
+                headmaster_name = hm.formatted_name or f"{hm.first_name} {hm.last_name or ''}".strip()
+        except Exception:
+            headmaster_name = ""
+
+        pdf_bytes = generate_homeroom_schedule_pdf_bytes(
+            school_name=school_name,
+            school_address=school_address,
+            periode=periode,
+            semester_label=sem_lbl,
+            class_name=class_name,
+            homeroom_teacher_name=homeroom_teacher_name,
+            rows=rows,
+            teachers=teachers,
+            headmaster_name=headmaster_name,
+        )
+        safe_cls = class_name.replace(" ", "_").replace("/", "-")
+        safe_periode = periode.replace("/", "-").replace(" ", "_")
+        filename = f"Jadwal_Wali_Kelas_{safe_cls}_{safe_periode}.pdf"
+        return pdf_bytes, filename
+
     def save_matrix_by_school_info(
         self,
         db: Session,

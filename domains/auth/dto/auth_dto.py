@@ -12,6 +12,11 @@ class StudentLoginRequest(BaseModel):
     password: str = Field(..., description="Kata sandi akun")
 
 
+class ParentLoginRequest(BaseModel):
+    username: str = Field(..., description="Username akun orang tua")
+    password: str = Field(..., description="Kata sandi akun")
+
+
 class RefreshTokenRequest(BaseModel):
     refresh_token: Optional[str] = Field(None, description="Refresh token string (opsional jika ada di cookie)")
 

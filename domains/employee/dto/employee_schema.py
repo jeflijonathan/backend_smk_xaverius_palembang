@@ -38,8 +38,20 @@ class EmployeeDetailBase(BaseModel):
     RT: Optional[str] = None
     RW: Optional[str] = None
     zip_code: Optional[str] = None
-    phone_number: Optional[str] = None 
+    phone_number: Optional[str] = None
+    ktp: Optional[str] = None
+    ktp_masked: Optional[str] = None
     description: Optional[str] = None
+
+    @field_validator('ktp')
+    @classmethod
+    def validate_ktp(cls, v: Optional[str]) -> Optional[str]:
+        if not v or not v.strip():
+            return None
+        cleaned = v.strip().replace(" ", "").replace("-", "")
+        if not cleaned.isdigit() or len(cleaned) != 16:
+            raise ValueError("Nomor KTP (NIK) harus terdiri dari 16 digit angka")
+        return cleaned
 
     @field_validator('phone_number')
     @classmethod

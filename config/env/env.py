@@ -29,6 +29,7 @@ class Env:
         self.mailFromName = os.getenv("MAIL_FROM_NAME", "Anti-Spoofing Admin")
 
         self.jwtSecret = os.getenv("JWT_SECRET", "smk_xaverius_palembang_super_secret_jwt_key_2026")
+        self.ktpEncryptionKey = os.getenv("KTP_ENCRYPTION_KEY", "")
         self.jwtAlgorithm = os.getenv("JWT_ALGORITHM", "HS256")
         self.accessTokenExpireMinutes = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
         self.refreshTokenExpireDays = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))

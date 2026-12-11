@@ -21,6 +21,7 @@ import domains.schedule.schedule_model
 import domains.announcement.announcement_model
 import domains.extracurricular.extracurricular_model
 import domains.rapor.rapor_model
+import domains.parent.parent_model
 
 if __name__ == "__main__":
     print("Creating all tables in database...")

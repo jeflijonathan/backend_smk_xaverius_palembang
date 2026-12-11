@@ -3,6 +3,7 @@ from sqlalchemy import or_
 from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session
 from common.base.baseMysql import BaseMySQLService
+from common.security.sensitive_data import encrypt_sensitive, hash_sensitive
 from domains.employee.employee_model import EmployeeModel, EmployeeDetailModel, AcademicTitleModel, EmployeeTitleModel
 from domains.users.user_model import UserModel
 from domains.auth.role_model import RoleModel
@@ -93,6 +94,30 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
         ]
         return self.find_one(db, {"id": id}, options)
 
+    def _apply_ktp_to_detail(
+        self,
+        db: Session,
+        detail_data: Dict[str, Any],
+        exclude_employee_id: Optional[str] = None,
+    ) -> None:
+        detail_data.pop("ktp_masked", None)
+        if "ktp" not in detail_data:
+            return
+        ktp_val = detail_data.pop("ktp")
+        if ktp_val and str(ktp_val).strip():
+            ktp_clean = str(ktp_val).strip()
+            ktp_h = hash_sensitive(ktp_clean)
+            q = db.query(EmployeeDetailModel).filter(EmployeeDetailModel.ktp_hash == ktp_h)
+            if exclude_employee_id:
+                q = q.filter(EmployeeDetailModel.employee_id != exclude_employee_id)
+            if q.first():
+                raise ValueError("Nomor KTP sudah digunakan oleh pegawai lain")
+            detail_data["ktp_encrypted"] = encrypt_sensitive(ktp_clean)
+            detail_data["ktp_hash"] = ktp_h
+        else:
+            detail_data["ktp_encrypted"] = None
+            detail_data["ktp_hash"] = None
+
     def get_academic_titles(self, db: Session, title_type: Optional[str] = None) -> List[AcademicTitleModel]:
         query = db.query(AcademicTitleModel)
         if title_type:
@@ -136,6 +161,8 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                 for k, v in list(detail_data.items()):
                     if isinstance(v, str) and not v.strip():
                         detail_data[k] = None
+
+                self._apply_ktp_to_detail(db, detail_data, exclude_employee_id=employee_id)
 
                 phone_val = detail_data.get("phone_number")
                 if phone_val and str(phone_val).strip():
@@ -205,6 +232,7 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                     db.add(t_record)
 
             if detail_data:
+                self._apply_ktp_to_detail(db, detail_data)
                 detail_data["employee_id"] = new_employee.id
                 new_detail = EmployeeDetailModel(**detail_data)
                 db.add(new_detail)
@@ -341,6 +369,8 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                 for k, v in list(detail_data.items()):
                     if isinstance(v, str) and not v.strip():
                         detail_data[k] = None
+
+                self._apply_ktp_to_detail(db, detail_data, exclude_employee_id=employee_id)
 
                 phone_val = detail_data.get("phone_number")
                 if phone_val and str(phone_val).strip():

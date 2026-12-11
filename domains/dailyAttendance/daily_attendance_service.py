@@ -23,6 +23,7 @@ from domains.attendance.attendance_model import StudentAttendanceModel
 from domains.attendance.attendance_service import AttendanceService, DAY_NAMES_ID
 from domains.classes.class_model import ClassModel, ClassDetailModel, class_student_association
 from domains.student.student_model import StudentModel
+from domains.parent.parent_model import ParentModel
 from domains.employee.employee_model import EmployeeModel
 from domains.uploadFile.upload_file_model import UploadFileModel
 from domains.schoolInformation.school_information_model import SchoolInformationModel
@@ -105,6 +106,39 @@ class DailyAttendanceService:
     def _is_guru_mapel_only(self, user_payload: Optional[Dict[str, Any]]) -> bool:
         roles = set(self._get_user_roles(user_payload))
         return bool(roles & {"guru", "teacher"}) and not bool(roles & PIKET_AND_STAFF_ROLES)
+
+    def _is_parent(self, user_payload: Optional[Dict[str, Any]]) -> bool:
+        if not user_payload:
+            return False
+        roles = set(self._get_user_roles(user_payload))
+        return bool(roles & {"orang_tua", "parent"}) or user_payload.get("user_type") == "parent"
+
+    def _get_parent_student_ids(self, db: Session, user_payload: Optional[Dict[str, Any]]) -> List[str]:
+        if not user_payload:
+            return []
+        user_id = user_payload.get("sub") or user_payload.get("user_id")
+        parent_id = user_payload.get("parent_id")
+        q = db.query(ParentModel)
+        if parent_id:
+            parent = q.filter(ParentModel.id == parent_id).first()
+        elif user_id:
+            parent = q.filter(ParentModel.user_id == user_id).first()
+        else:
+            parent = None
+        if not parent:
+            return []
+        return [s.id for s in (parent.students or []) if s.deleted_at is None]
+
+    def _filter_students_for_parent(
+        self,
+        db: Session,
+        students: List[StudentModel],
+        user_payload: Optional[Dict[str, Any]],
+    ) -> List[StudentModel]:
+        if not self._is_parent(user_payload):
+            return students
+        allowed = set(self._get_parent_student_ids(db, user_payload))
+        return [st for st in students if st.id in allowed]
 
     def _get_logged_in_student(self, db: Session, user_payload: Optional[Dict[str, Any]]) -> Optional[StudentModel]:
         if not user_payload:
@@ -254,6 +288,31 @@ class DailyAttendanceService:
                     )
                 )
             return q.order_by(ClassModel.name.asc()).all()
+
+        # 4. Orang Tua -> Kelas yang diikuti oleh anak-anaknya yang tertaut
+        if self._is_parent(user_payload):
+            student_ids = self._get_parent_student_ids(db, user_payload)
+            if not student_ids:
+                return []
+            q = (
+                db.query(ClassModel)
+                .join(
+                    class_student_association,
+                    ClassModel.id == class_student_association.c.id_class,
+                )
+                .filter(
+                    class_student_association.c.id_student.in_(student_ids),
+                    ClassModel.deleted_at.is_(None),
+                )
+            )
+            if id_school_information:
+                q = q.filter(
+                    or_(
+                        ClassModel.id_school_information == id_school_information,
+                        ClassModel.details.any(ClassDetailModel.id_school_information == id_school_information),
+                    )
+                )
+            return q.distinct().order_by(ClassModel.name.asc()).all()
 
         return []
 
@@ -411,7 +470,9 @@ class DailyAttendanceService:
             }
 
         date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
-        student_models = self.repository.get_students_by_class_id(db, id_class)
+        student_models = self._filter_students_for_parent(
+            db, self.repository.get_students_by_class_id(db, id_class), user_payload
+        )
         existing_records = self.repository.get_daily_attendances(
             db, id_school_information, id_class, date_obj
         )
@@ -550,7 +611,9 @@ class DailyAttendanceService:
             d.day for (d, _) in effective_dates if d.year == year and d.month == month
         }
 
-        students = self.repository.get_students_by_class_id(db, id_class)
+        students = self._filter_students_for_parent(
+            db, self.repository.get_students_by_class_id(db, id_class), user_payload
+        )
         records = self.repository.get_daily_attendances_in_range(
             db, id_school_information, id_class, start_date, end_date
         )
@@ -608,6 +671,359 @@ class DailyAttendanceService:
             "days_in_month": max_days,
             "effective_days": sorted(effective_day_nums),
             "rows": rows,
+        }
+
+    def get_overall_recap(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        semester: str = "ALL",
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Rekap keseluruhan absensi buku induk lintas semua bulan pada periode/semester terpilih."""
+        self._ensure_table(db)
+        if not self._verify_class_access(db, id_school_information, id_class, user_payload):
+            raise ValueError("Akses ditolak untuk kelas ini.")
+
+        sem_norm = (semester or "ALL").strip().upper()
+        effective_dates, _ = self.attendance_helper._get_effective_dates_for_year(
+            db, id_school_information
+        )
+
+        # Kelompokkan tanggal efektif berdasarkan (year, month) sesuai filter semester
+        short_months = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+        month_effective_counts: Dict[str, int] = {}
+        filtered_dates: List[date_type] = []
+        for d, sem_label in effective_dates:
+            if sem_norm == "GANJIL" and "ganjil" not in str(sem_label or "").lower():
+                if d.month < 7:
+                    continue
+            elif sem_norm == "GENAP" and "genap" not in str(sem_label or "").lower():
+                if d.month >= 7:
+                    continue
+            m_key = f"{d.year}-{d.month:02d}"
+            month_effective_counts[m_key] = month_effective_counts.get(m_key, 0) + 1
+            filtered_dates.append(d)
+
+        filtered_dates = sorted(set(filtered_dates))
+        sorted_month_keys = sorted(month_effective_counts.keys())
+        months_meta = []
+        for m_key in sorted_month_keys:
+            y_str, m_str = m_key.split("-")
+            y_int, m_int = int(y_str), int(m_str)
+            months_meta.append({
+                "key": m_key,
+                "year": y_int,
+                "month": m_int,
+                "label": f"{short_months[m_int - 1]} {y_int}",
+                "effective_days": month_effective_counts[m_key],
+            })
+
+        meetings_meta = []
+        for p_idx, d in enumerate(filtered_dates, start=1):
+            m_key = f"{d.year}-{d.month:02d}"
+            meetings_meta.append({
+                "pertemuan_ke": p_idx,
+                "date": d.isoformat(),
+                "month_key": m_key,
+                "date_label": f"{d.day:02d} {short_months[d.month - 1]} {d.year}",
+            })
+
+        students = self._filter_students_for_parent(
+            db, self.repository.get_students_by_class_id(db, id_class), user_payload
+        )
+        if not filtered_dates:
+            return {
+                "semester": sem_norm,
+                "months": [],
+                "meetings": [],
+                "total_effective_days": 0,
+                "rows": [],
+            }
+
+        start_date = min(filtered_dates)
+        end_date = max(filtered_dates)
+        records = self.repository.get_daily_attendances_in_range(
+            db, id_school_information, id_class, start_date, end_date
+        )
+
+        allowed_dates = {d.isoformat() for d in filtered_dates}
+        # (id_student, date_iso) -> {status, notes}
+        student_day_map: Dict[tuple, Dict[str, Any]] = {}
+        for r in records:
+            d_iso = r.date.isoformat()
+            if d_iso not in allowed_dates:
+                continue
+            code = (r.status or "HADIR").upper()
+            student_day_map[(r.id_student, d_iso)] = {
+                "status": code,
+                "notes": r.notes or "",
+            }
+
+        rows = []
+        for idx, st in enumerate(students, start=1):
+            days_map: Dict[str, Dict[str, Any]] = {}
+            tot_h = 0
+            tot_s = 0
+            tot_i = 0
+            tot_a = 0
+
+            for m_meta in meetings_meta:
+                d_iso = m_meta["date"]
+                entry = student_day_map.get((st.id, d_iso))
+                if not entry:
+                    continue
+                code = entry["status"]
+                days_map[d_iso] = entry
+                if code == "HADIR":
+                    tot_h += 1
+                elif code == "SAKIT":
+                    tot_s += 1
+                elif code == "IZIN":
+                    tot_i += 1
+                elif code == "ALPA":
+                    tot_a += 1
+
+            tot_absent = tot_s + tot_i + tot_a
+            tot_recorded = tot_h + tot_absent
+            pct = round((tot_h / tot_recorded) * 100, 1) if tot_recorded > 0 else None
+
+            gender_raw = (st.gender or "").strip().upper()
+            gender_short = "L" if gender_raw.startswith("L") or gender_raw == "MALE" else (
+                "P" if gender_raw.startswith("P") or gender_raw == "FEMALE" else "-"
+            )
+
+            rows.append({
+                "no": idx,
+                "id_student": st.id,
+                "nis": st.nis or "-",
+                "name": f"{st.first_name} {st.last_name or ''}".strip(),
+                "gender": gender_short,
+                "days": days_map,
+                "hadir": tot_h,
+                "sakit": tot_s,
+                "izin": tot_i,
+                "alpa": tot_a,
+                "total_absent": tot_absent,
+                "total_recorded": tot_recorded,
+                "attendance_pct": pct,
+            })
+
+        return {
+            "semester": sem_norm,
+            "months": months_meta,
+            "meetings": meetings_meta,
+            "total_effective_days": len(filtered_dates),
+            "rows": rows,
+        }
+
+    def get_kesiswaan_dashboard(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: Optional[str] = None,
+        semester: str = "ALL",
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Dashboard Kesiswaan & Wali Kelas: rekap bulanan (grafik + tabel) dan rekap per siswa."""
+        self._ensure_table(db)
+        sem_norm = (semester or "ALL").strip().upper()
+        accessible_classes = self._get_accessible_classes(db, id_school_information, user_payload)
+        is_wali_only = self._is_wali_kelas_only(user_payload)
+        has_all_access = self._has_all_classes_access(user_payload)
+
+        classes_payload = [{"id_class": c.id, "name": c.name} for c in accessible_classes]
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+        periode_label = school_info.periode if school_info else ""
+
+        if not accessible_classes:
+            return {
+                "periode": periode_label,
+                "semester": sem_norm,
+                "is_wali_kelas_only": is_wali_only,
+                "can_view_all_classes": has_all_access,
+                "classes": [],
+                "selected_class_id": "",
+                "summary": {
+                    "total_students": 0,
+                    "total_hadir": 0,
+                    "total_izin": 0,
+                    "total_sakit": 0,
+                    "total_alpa": 0,
+                    "total_absent": 0,
+                    "attendance_pct": None,
+                },
+                "monthly_recap": [],
+                "student_recap": [],
+            }
+
+        accessible_map = {c.id: c for c in accessible_classes}
+        if id_class == "ALL" and has_all_access:
+            selected_class_id = "ALL"
+            target_classes = accessible_classes
+        elif id_class and id_class in accessible_map:
+            selected_class_id = id_class
+            target_classes = [accessible_map[id_class]]
+        else:
+            selected_class_id = "ALL" if has_all_access else accessible_classes[0].id
+            target_classes = accessible_classes if has_all_access else [accessible_classes[0]]
+
+        effective_dates, _ = self.attendance_helper._get_effective_dates_for_year(
+            db, id_school_information
+        )
+        full_months = [
+            "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+        ]
+        short_months = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+        month_keys_ordered: List[str] = []
+        month_key_set = set()
+        filtered_dates: List[date_type] = []
+        for d, sem_label in effective_dates:
+            if sem_norm == "GANJIL" and "ganjil" not in str(sem_label or "").lower():
+                if d.month < 7:
+                    continue
+            elif sem_norm == "GENAP" and "genap" not in str(sem_label or "").lower():
+                if d.month >= 7:
+                    continue
+            filtered_dates.append(d)
+            m_key = f"{d.year}-{d.month:02d}"
+            if m_key not in month_key_set:
+                month_key_set.add(m_key)
+                month_keys_ordered.append(m_key)
+        month_keys_ordered.sort()
+
+        monthly_buckets: Dict[str, Dict[str, int]] = {
+            m_key: {"hadir": 0, "izin": 0, "sakit": 0, "alpa": 0}
+            for m_key in month_keys_ordered
+        }
+
+        target_class_ids = [c.id for c in target_classes]
+        students_with_class: List[tuple] = []
+        seen_student_ids = set()
+        for cls_obj in target_classes:
+            cls_students = self.repository.get_students_by_class_id(db, cls_obj.id)
+            for st in cls_students:
+                if st.id in seen_student_ids:
+                    continue
+                seen_student_ids.add(st.id)
+                students_with_class.append((st, cls_obj.name))
+
+        records: List[DailyStudentAttendanceModel] = []
+        if filtered_dates and target_class_ids:
+            start_date = min(filtered_dates)
+            end_date = max(filtered_dates)
+            records = (
+                db.query(DailyStudentAttendanceModel)
+                .filter(
+                    DailyStudentAttendanceModel.id_school_information == id_school_information,
+                    DailyStudentAttendanceModel.id_class.in_(target_class_ids),
+                    DailyStudentAttendanceModel.date >= start_date,
+                    DailyStudentAttendanceModel.date <= end_date,
+                    DailyStudentAttendanceModel.deleted_at.is_(None),
+                )
+                .all()
+            )
+
+        student_totals: Dict[str, Dict[str, int]] = {}
+        for r in records:
+            m_key = f"{r.date.year}-{r.date.month:02d}"
+            if m_key not in month_key_set:
+                continue
+            code = (r.status or "HADIR").upper()
+            st_bucket = student_totals.setdefault(
+                r.id_student, {"hadir": 0, "izin": 0, "sakit": 0, "alpa": 0}
+            )
+            m_bucket = monthly_buckets[m_key]
+            if code == "HADIR":
+                st_bucket["hadir"] += 1
+                m_bucket["hadir"] += 1
+            elif code == "IZIN":
+                st_bucket["izin"] += 1
+                m_bucket["izin"] += 1
+            elif code == "SAKIT":
+                st_bucket["sakit"] += 1
+                m_bucket["sakit"] += 1
+            elif code == "ALPA":
+                st_bucket["alpa"] += 1
+                m_bucket["alpa"] += 1
+
+        monthly_recap = []
+        tot_h = tot_i = tot_s = tot_a = 0
+        for m_key in month_keys_ordered:
+            y_str, m_str = m_key.split("-")
+            y_int, m_int = int(y_str), int(m_str)
+            mb = monthly_buckets[m_key]
+            jml_absen = mb["izin"] + mb["sakit"] + mb["alpa"]
+            tot_h += mb["hadir"]
+            tot_i += mb["izin"]
+            tot_s += mb["sakit"]
+            tot_a += mb["alpa"]
+            monthly_recap.append({
+                "key": m_key,
+                "label": full_months[m_int - 1],
+                "short_label": f"{short_months[m_int - 1]} {y_int}",
+                "hadir": mb["hadir"],
+                "izin": mb["izin"],
+                "sakit": mb["sakit"],
+                "alpa": mb["alpa"],
+                "jumlah_absen": jml_absen,
+            })
+
+        student_recap = []
+        for idx, (st, cls_name) in enumerate(students_with_class, start=1):
+            sb = student_totals.get(st.id, {"hadir": 0, "izin": 0, "sakit": 0, "alpa": 0})
+            abs_cnt = sb["izin"] + sb["sakit"] + sb["alpa"]
+            rec_cnt = sb["hadir"] + abs_cnt
+            pct = round((sb["hadir"] / rec_cnt) * 100, 1) if rec_cnt > 0 else None
+            gender_raw = (st.gender or "").strip().upper()
+            gender_short = "L" if gender_raw.startswith("L") or gender_raw == "MALE" else (
+                "P" if gender_raw.startswith("P") or gender_raw == "FEMALE" else "-"
+            )
+            student_recap.append({
+                "no": idx,
+                "id_student": st.id,
+                "nis": st.nis or "-",
+                "nisn": st.nisn or "-",
+                "name": f"{st.first_name} {st.last_name or ''}".strip(),
+                "class_name": cls_name,
+                "gender": gender_short,
+                "hadir": sb["hadir"],
+                "izin": sb["izin"],
+                "sakit": sb["sakit"],
+                "alpa": sb["alpa"],
+                "total_absent": abs_cnt,
+                "attendance_pct": pct,
+            })
+
+        tot_absent = tot_i + tot_s + tot_a
+        tot_recorded = tot_h + tot_absent
+        overall_pct = round((tot_h / tot_recorded) * 100, 1) if tot_recorded > 0 else None
+
+        return {
+            "periode": periode_label,
+            "semester": sem_norm,
+            "is_wali_kelas_only": is_wali_only,
+            "can_view_all_classes": has_all_access,
+            "classes": classes_payload,
+            "selected_class_id": selected_class_id,
+            "summary": {
+                "total_students": len(students_with_class),
+                "total_hadir": tot_h,
+                "total_izin": tot_i,
+                "total_sakit": tot_s,
+                "total_alpa": tot_a,
+                "total_absent": tot_absent,
+                "attendance_pct": overall_pct,
+            },
+            "monthly_recap": monthly_recap,
+            "student_recap": student_recap,
         }
 
     # =========================================================================
@@ -692,6 +1108,7 @@ class DailyAttendanceService:
         is_guru_piket = "guru_piket" in roles or self._can_verify_leave(user_payload)
         is_wali_kelas = self._is_wali_kelas_only(user_payload)
         is_guru_mapel = self._is_guru_mapel_only(user_payload)
+        is_parent = self._is_parent(user_payload)
 
         detected_student = None
         detected_class = None
@@ -729,7 +1146,9 @@ class DailyAttendanceService:
             if is_pure_siswa and detected_student:
                 students_list = [detected_student]
             else:
-                students_in_cls = self.repository.get_students_by_class_id(db, cls_obj.id)
+                students_in_cls = self._filter_students_for_parent(
+                    db, self.repository.get_students_by_class_id(db, cls_obj.id), user_payload
+                )
                 students_list = [
                     {
                         "id_student": st.id,
@@ -751,6 +1170,7 @@ class DailyAttendanceService:
             "is_guru_piket": is_guru_piket,
             "is_wali_kelas": is_wali_kelas,
             "is_guru_mapel": is_guru_mapel,
+            "is_orang_tua": is_parent,
             "can_submit": not is_guru_mapel,
             "can_verify": self._can_verify_leave(user_payload),
             "can_manage_types": self._can_verify_leave(user_payload),
@@ -822,6 +1242,11 @@ class DailyAttendanceService:
             if not stu:
                 return []
             q = q.filter(LeaveLetterModel.id_student == stu.id)
+        elif self._is_parent(user_payload):
+            parent_student_ids = self._get_parent_student_ids(db, user_payload)
+            if not parent_student_ids:
+                return []
+            q = q.filter(LeaveLetterModel.id_student.in_(parent_student_ids))
         elif self._is_pengurus_kelas(user_payload) or self._is_wali_kelas_only(user_payload):
             accessible = self._get_accessible_classes(db, id_school_information, user_payload)
             cls_ids = [c.id for c in accessible]
@@ -853,6 +1278,7 @@ class DailyAttendanceService:
 
         is_pure_siswa = self._is_pure_siswa(user_payload)
         is_pengurus = self._is_pengurus_kelas(user_payload) and not self._can_verify_leave(user_payload)
+        is_parent = self._is_parent(user_payload)
 
         target_student_id = payload.id_student
         target_class_id = payload.id_class
@@ -883,6 +1309,20 @@ class DailyAttendanceService:
                 )
                 if not enrolled:
                     raise ValueError("Akses ditolak: Siswa yang dipilih bukan anggota kelas Anda.")
+            elif is_parent:
+                parent_student_ids = self._get_parent_student_ids(db, user_payload)
+                if target_student_id not in parent_student_ids:
+                    raise ValueError("Akses ditolak: Anda hanya dapat mengirim surat izin untuk siswa yang tertaut dengan akun Anda.")
+                enrolled = (
+                    db.query(class_student_association)
+                    .filter(
+                        class_student_association.c.id_class == target_class_id,
+                        class_student_association.c.id_student == target_student_id,
+                    )
+                    .first()
+                )
+                if not enrolled:
+                    raise ValueError("Siswa tidak terdaftar pada kelas yang dipilih.")
 
         start_d = datetime.strptime(payload.start_date, "%Y-%m-%d").date()
         end_d = datetime.strptime(payload.end_date, "%Y-%m-%d").date()
@@ -948,6 +1388,10 @@ class DailyAttendanceService:
             stu = self._get_logged_in_student(db, user_payload)
             if not stu or letter.id_student != stu.id:
                 raise ValueError("Akses ditolak: Anda hanya dapat membatalkan surat izin Anda sendiri.")
+        elif self._is_parent(user_payload):
+            parent_student_ids = self._get_parent_student_ids(db, user_payload)
+            if letter.id_student not in parent_student_ids:
+                raise ValueError("Akses ditolak: Anda hanya dapat membatalkan surat izin siswa yang tertaut.")
         elif self._is_pengurus_kelas(user_payload) and not self._can_verify_leave(user_payload):
             accessible = self._get_accessible_classes(db, letter.id_school_information, user_payload)
             if not any(c.id == letter.id_class for c in accessible):

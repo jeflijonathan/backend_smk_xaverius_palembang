@@ -7,6 +7,7 @@ from config.env.env import env
 from domains.users.user_model import UserModel
 from domains.employee.employee_model import EmployeeModel, EmployeeDetailModel
 from domains.student.student_model import StudentModel
+from domains.parent.parent_model import UserParentModel, ParentModel
 from domains.auth.refresh_token_model import RefreshTokenModel
 from domains.auth.dto.auth_dto import (
     AuthResponseData,
@@ -53,6 +54,31 @@ def create_access_token(
         "identifier": identifier,
         "roles": [r.name for r in user.roles],
         "active_role": active_role,
+        "type": "access",
+        "iat": now,
+        "exp": expire,
+    }
+    token = jwt.encode(payload, env.jwtSecret, algorithm=env.jwtAlgorithm)
+    expires_in = int(expire_delta.total_seconds())
+    return token, expires_in
+
+
+def create_parent_access_token(
+    parent_user: UserParentModel,
+    parent: ParentModel,
+) -> tuple[str, int]:
+    expire_delta = timedelta(minutes=env.accessTokenExpireMinutes)
+    now = datetime.now(timezone.utc)
+    expire = now + expire_delta
+    payload = {
+        "sub": parent_user.id,
+        "parent_id": parent.id,
+        "username": parent_user.username,
+        "full_name": parent.name,
+        "user_type": "parent",
+        "identifier": parent_user.username,
+        "roles": ["orang_tua"],
+        "active_role": "orang_tua",
         "type": "access",
         "iat": now,
         "exp": expire,
@@ -192,6 +218,40 @@ class AuthService:
                 identifier=student.nis,
                 roles=[RoleDTO(id=r.id, name=r.name) for r in student.user.roles],
                 profile_url=student.profile_url,
+            ),
+        )
+
+    def login_parent(self, db: Session, username: str, password: str) -> AuthResponseData:
+        self.revoke_expired_tokens(db)
+        parent_user = (
+            db.query(UserParentModel)
+            .options(joinedload(UserParentModel.parent_profile))
+            .filter(UserParentModel.username == username.strip())
+            .first()
+        )
+        if not parent_user or not parent_user.parent_profile:
+            raise ValueError("Username atau password salah")
+
+        if not verify_password(password, parent_user.password):
+            raise ValueError("Username atau password salah")
+
+        parent = parent_user.parent_profile
+        access_token, expires_in = create_parent_access_token(parent_user, parent)
+        refresh_token_str, _ = create_refresh_token(parent_user.id)
+
+        return AuthResponseData(
+            access_token=access_token,
+            refresh_token=refresh_token_str,
+            token_type="Bearer",
+            expires_in=expires_in,
+            user=AuthUserDTO(
+                id=parent_user.id,
+                full_name=parent.name,
+                username=parent_user.username,
+                user_type="parent",
+                identifier=parent_user.username,
+                roles=[RoleDTO(id="orang_tua", name="orang_tua")],
+                profile_url=None,
             ),
         )
 

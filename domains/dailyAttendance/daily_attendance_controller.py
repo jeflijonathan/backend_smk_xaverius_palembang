@@ -19,6 +19,8 @@ _daily_service = DailyAttendanceService()
 DAILY_ATTENDANCE_VIEW_ROLES = [
     "siswa",
     "student",
+    "orang_tua",
+    "parent",
     "pengurus_kelas",
     "guru_piket",
     "wali_kelas",
@@ -36,6 +38,8 @@ DAILY_ATTENDANCE_VIEW_ROLES = [
 BUKU_INDUK_VIEW_ROLES = [
     "siswa",
     "student",
+    "orang_tua",
+    "parent",
     "pengurus_kelas",
     "guru_piket",
     "wali_kelas",
@@ -64,6 +68,8 @@ DAILY_ATTENDANCE_EDIT_ROLES = [
 LEAVE_LETTER_SUBMIT_ROLES = [
     "siswa",
     "student",
+    "orang_tua",
+    "parent",
     "pengurus_kelas",
     "guru_piket",
     "wali_kelas",
@@ -194,6 +200,74 @@ class DailyAttendanceController(
                 return cls.handle_success(
                     data=data,
                     message="Buku induk kehadiran bulanan berhasil diambil.",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/overall-recap",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(BUKU_INDUK_VIEW_ROLES))],
+        )
+        def get_overall_recap(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            semester: str = Query("ALL"),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.get_overall_recap(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    semester=semester,
+                    user_payload=user_payload,
+                )
+                return cls.handle_success(
+                    data=data,
+                    message="Rekap keseluruhan absensi bulanan berhasil diambil.",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/kesiswaan-dashboard",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([
+                "kesiswaan",
+                "wali_kelas",
+                "walikelas",
+                "kepala_sekolah",
+                "kurikulum",
+                "guru_piket",
+                "tu",
+                "admin",
+                "superadmin",
+            ]))],
+        )
+        def get_kesiswaan_dashboard(
+            id_school_information: str = Query(...),
+            id_class: Optional[str] = Query(None),
+            semester: str = Query("ALL"),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.get_kesiswaan_dashboard(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    semester=semester,
+                    user_payload=user_payload,
+                )
+                return cls.handle_success(
+                    data=data,
+                    message="Data dashboard kesiswaan berhasil diambil.",
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)

@@ -15,6 +15,8 @@ def _parse_integrity_error(error: IntegrityError) -> str:
     msg = str(error.orig) if hasattr(error, 'orig') else str(error)
     if "phone_number" in msg:
         return "Nomor telepon sudah digunakan oleh pegawai lain"
+    elif "ktp_hash" in msg:
+        return "Nomor KTP sudah digunakan oleh pegawai lain"
     elif "niy" in msg:
         return "NIY sudah digunakan oleh pegawai lain"
     elif "email" in msg:
@@ -39,7 +41,13 @@ class EmployeeController(BaseController, prefix="/employees", tags=["Employees"]
                     search=pagination.value,
                 )
 
-                data = [EmployeeResponse.model_validate(emp).model_dump() for emp in employees]
+                data = []
+                for emp in employees:
+                    emp_dict = EmployeeResponse.model_validate(emp).model_dump()
+                    if emp_dict.get("detail"):
+                        # Jangan kirim nomor KTP asli pada response list massal; cukup versi masked
+                        emp_dict["detail"]["ktp"] = None
+                    data.append(emp_dict)
 
                 return cls.handle_paginated_success(
                     data=data,

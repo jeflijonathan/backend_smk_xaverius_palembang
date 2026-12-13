@@ -34,10 +34,7 @@ class ClassRepository(BaseMySQLService[ClassModel]):
             for k, v in where.items():
                 if k == "id_school_information" and v is not None:
                     stmt = stmt.where(
-                        or_(
-                            ClassModel.id_school_information == v,
-                            ClassModel.details.any(ClassDetailModel.id_school_information == v),
-                        )
+                        ClassModel.details.any(ClassDetailModel.id_school_information == v)
                     )
                 elif hasattr(ClassModel, k) and v is not None:
                     stmt = stmt.where(getattr(ClassModel, k) == v)
@@ -81,10 +78,7 @@ class ClassRepository(BaseMySQLService[ClassModel]):
             for k, v in where.items():
                 if k == "id_school_information" and v is not None:
                     stmt = stmt.where(
-                        or_(
-                            ClassModel.id_school_information == v,
-                            ClassModel.details.any(ClassDetailModel.id_school_information == v),
-                        )
+                        ClassModel.details.any(ClassDetailModel.id_school_information == v)
                     )
                 elif hasattr(ClassModel, k) and v is not None:
                     stmt = stmt.where(getattr(ClassModel, k) == v)

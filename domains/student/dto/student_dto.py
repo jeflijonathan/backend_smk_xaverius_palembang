@@ -69,6 +69,7 @@ class CreateStudentDTO(BaseModel):
     gender: str = Field("L", max_length=1)
     birth_place: Optional[str] = Field(None, max_length=50)
     birth_date: Optional[date] = None
+    blood_type: Optional[str] = Field(None, max_length=10)
     address: Optional[str] = Field(None, max_length=100)
     rt: Optional[str] = Field(None, max_length=10)
     rw: Optional[str] = Field(None, max_length=10)
@@ -118,6 +119,7 @@ class UpdateStudentDTO(BaseModel):
     gender: Optional[str] = Field(None, max_length=1)
     birth_place: Optional[str] = Field(None, max_length=50)
     birth_date: Optional[date] = None
+    blood_type: Optional[str] = Field(None, max_length=10)
     address: Optional[str] = Field(None, max_length=100)
     rt: Optional[str] = Field(None, max_length=10)
     rw: Optional[str] = Field(None, max_length=10)
@@ -175,6 +177,7 @@ class StudentResponseDTO(BaseModel):
     rw: Optional[str] = None
     birth_place: Optional[str] = None
     birth_date: Optional[date] = None
+    blood_type: Optional[str] = None
     zip_code: Optional[str] = None
     address: Optional[str] = None
     email: Optional[str] = None

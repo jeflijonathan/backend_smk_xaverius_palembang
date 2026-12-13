@@ -627,3 +627,389 @@ class ExtracurricularService:
 
         db.commit()
         return {"saved": saved_count}
+
+
+    def get_attendance_meetings(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Generate daftar pertemuan ekstrakurikuler berdasarkan jadwal kategori ekstra & kalender akademik."""
+        from domains.academicCalendar.academic_calendar_model import AcademicCalendarModel
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        cat_name = extra.category_extra.name if extra.category_extra else ""
+        sched_rows = (
+            db.query(ScheduleClassExtraModel)
+            .filter(
+                ScheduleClassExtraModel.id_school_information == extra.id_school_information,
+                (ScheduleClassExtraModel.id_category_extra == extra.id_category_extra)
+                | (ScheduleClassExtraModel.extra_name.ilike(cat_name)),
+            )
+            .all()
+        )
+
+        # Map hari jadwal -> info slot (time_range, jp)
+        day_slot_map: Dict[str, Dict[str, Any]] = {}
+        schedule_slots: List[Dict[str, Any]] = []
+        seen_slot_keys = set()
+        for r in sched_rows:
+            d_key = (r.day or "").strip().lower()
+            if not d_key:
+                continue
+            slot_key = f"{d_key}|{r.time_range or ''}|{r.jp or ''}"
+            if slot_key not in seen_slot_keys:
+                seen_slot_keys.add(slot_key)
+                schedule_slots.append(
+                    {
+                        "day": r.day,
+                        "time_range": r.time_range or "-",
+                        "jp": r.jp or "-",
+                    }
+                )
+            if d_key not in day_slot_map:
+                day_slot_map[d_key] = {
+                    "day": r.day,
+                    "time_range": r.time_range or "-",
+                    "jp": r.jp or "-",
+                }
+
+        # Ambil hari efektif dari kalender akademik
+        cal_q = db.query(AcademicCalendarModel).filter(
+            AcademicCalendarModel.id_school_information == extra.id_school_information,
+            AcademicCalendarModel.is_holiday.is_(False),
+        )
+        if extra.semester:
+            sem_val = extra.semester.strip().upper()
+            cal_q = cal_q.filter(AcademicCalendarModel.semester == sem_val)
+        cal_days = cal_q.order_by(AcademicCalendarModel.date.asc()).all()
+
+        # Hitung total peserta aktif & rekap pertemuan yang sudah dicatat
+        active_participants = [p for p in (extra.participants or []) if p.status == "aktif"]
+        total_participants = len(active_participants)
+
+        att_rows = (
+            db.query(ExtracurricularAttendanceModel)
+            .filter(ExtracurricularAttendanceModel.id_extracurricular == id_extracurricular)
+            .all()
+        )
+        att_by_date: Dict[str, List[ExtracurricularAttendanceModel]] = {}
+        for a in att_rows:
+            d_str = a.meeting_date.isoformat() if a.meeting_date else ""
+            att_by_date.setdefault(d_str, []).append(a)
+
+        meetings: List[Dict[str, Any]] = []
+        pertemuan_ke = 1
+        for cday in cal_days:
+            c_day_lower = (cday.day or "").strip().lower()
+            if day_slot_map and c_day_lower not in day_slot_map:
+                continue
+            slot_info = day_slot_map.get(c_day_lower, {"day": cday.day, "time_range": "-", "jp": "-"})
+            d_str = cday.date.isoformat()
+            recs = att_by_date.get(d_str, [])
+            hadir_cnt = sum(1 for r in recs if r.status == "HADIR")
+            meetings.append(
+                {
+                    "pertemuan_ke": pertemuan_ke,
+                    "date": d_str,
+                    "day": cday.day or slot_info["day"],
+                    "time_range": slot_info["time_range"],
+                    "jp": slot_info["jp"],
+                    "semester": cday.semester,
+                    "is_recorded": len(recs) > 0,
+                    "recorded_count": len(recs),
+                    "hadir_count": hadir_cnt,
+                    "total_participants": total_participants,
+                }
+            )
+            pertemuan_ke += 1
+
+        return {
+            "id_extracurricular": extra.id_extracurricular,
+            "nama_ekstra": extra.nama_ekstra,
+            "category_name": cat_name,
+            "semester": extra.semester,
+            "has_schedule_slots": len(schedule_slots) > 0,
+            "schedule_slots": schedule_slots,
+            "total_participants": total_participants,
+            "meetings": meetings,
+        }
+
+    def get_attendance_sheet(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        meeting_date: str,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Ambil daftar peserta aktif beserta status kehadirannya pada tanggal pertemuan."""
+        from datetime import datetime as dt_cls
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        try:
+            target_date = dt_cls.strptime(meeting_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("Format tanggal tidak valid (gunakan YYYY-MM-DD).")
+
+        participants = [p for p in (extra.participants or []) if p.status == "aktif"]
+        existing_rows = (
+            db.query(ExtracurricularAttendanceModel)
+            .filter(
+                ExtracurricularAttendanceModel.id_extracurricular == id_extracurricular,
+                ExtracurricularAttendanceModel.meeting_date == target_date,
+            )
+            .all()
+        )
+        att_map = {r.id_student: r for r in existing_rows}
+
+        items: List[Dict[str, Any]] = []
+        for idx, p in enumerate(participants, start=1):
+            st = p.student
+            if not st:
+                continue
+            full_name = f"{st.first_name} {st.last_name or ''}".strip()
+            rec = att_map.get(st.id)
+            cls_name = "-"
+            if hasattr(st, "classes") and st.classes:
+                cls_name = st.classes[0].name or st.classes[0].kelas or "-"
+            items.append(
+                {
+                    "no": idx,
+                    "id_participant": p.id,
+                    "id_student": st.id,
+                    "nis": st.nis,
+                    "nisn": st.nisn,
+                    "name": full_name,
+                    "class_name": cls_name,
+                    "profile_url": st.profile_url,
+                    "status": rec.status if rec else "BELUM_DICATAT",
+                    "notes": rec.notes if rec else "",
+                    "verification_method": rec.verification_method if rec else None,
+                }
+            )
+
+        return {
+            "id_extracurricular": id_extracurricular,
+            "meeting_date": meeting_date,
+            "total_participants": len(items),
+            "students": items,
+        }
+
+    def save_attendance_batch(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        data: Any,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Simpan atau perbarui kehadiran peserta ekstrakurikuler secara batch."""
+        from datetime import datetime as dt_cls
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        target_date = dt_cls.strptime(data.meeting_date, "%Y-%m-%d").date()
+        actor_id = (user_payload.get("sub") or user_payload.get("user_id")) if user_payload else None
+
+        saved = 0
+        for item in data.attendances:
+            st_norm = (item.status or "HADIR").strip().upper()
+            if st_norm not in ("HADIR", "SAKIT", "IZIN", "ALPA"):
+                st_norm = "HADIR"
+            existing = (
+                db.query(ExtracurricularAttendanceModel)
+                .filter(
+                    ExtracurricularAttendanceModel.id_extracurricular == id_extracurricular,
+                    ExtracurricularAttendanceModel.id_student == item.id_student,
+                    ExtracurricularAttendanceModel.meeting_date == target_date,
+                )
+                .first()
+            )
+            if existing:
+                existing.status = st_norm
+                existing.notes = item.notes
+                existing.meeting_number = data.meeting_number
+                if data.day:
+                    existing.day = data.day
+                if data.time_range:
+                    existing.time_range = data.time_range
+                existing.verified_by = actor_id
+            else:
+                db.add(
+                    ExtracurricularAttendanceModel(
+                        id_extracurricular=id_extracurricular,
+                        id_student=item.id_student,
+                        id_school_information=extra.id_school_information,
+                        meeting_number=data.meeting_number,
+                        meeting_date=target_date,
+                        day=data.day,
+                        time_range=data.time_range,
+                        status=st_norm,
+                        notes=item.notes,
+                        verification_method="MANUAL",
+                        verified_by=actor_id,
+                    )
+                )
+            saved += 1
+
+        db.commit()
+        return {"saved": saved, "meeting_date": data.meeting_date}
+
+    def scan_attendance(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        data: Any,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Catat kehadiran peserta ekstrakurikuler via Barcode, Anti-Fake Face, dan Lokasi GPS."""
+        import json as _json
+        import base64
+        import tempfile
+        import os
+        from datetime import datetime as dt_cls
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+        from domains.attendance.attendance_service import StudentAttendanceService
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        target_date = dt_cls.strptime(data.meeting_date, "%Y-%m-%d").date()
+        att_svc = StudentAttendanceService()
+        settings = att_svc.get_settings(db, user_payload)
+
+        use_face = (
+            data.use_face_verification
+            if data.use_face_verification is not None
+            else bool(settings.get("use_face_verification"))
+        )
+        use_geo = (
+            data.use_geolocation
+            if data.use_geolocation is not None
+            else bool(settings.get("use_geolocation"))
+        )
+
+        # 1. Validasi Lokasi GPS jika aktif
+        if use_geo:
+            if data.latitude is None or data.longitude is None:
+                raise ValueError("Lokasi GPS wajib diaktifkan untuk verifikasi kehadiran.")
+            s_lat = settings.get("school_latitude")
+            s_lng = settings.get("school_longitude")
+            max_rad = float(settings.get("max_radius_meters") or 200)
+            if s_lat is not None and s_lng is not None:
+                dist = att_svc._haversine_meters(float(s_lat), float(s_lng), float(data.latitude), float(data.longitude))
+                if dist > max_rad:
+                    raise ValueError(
+                        f"Lokasi berada di luar radius yang diizinkan ({int(dist)}m > {int(max_rad)}m)."
+                    )
+
+        # 2. Cari siswa peserta berdasarkan barcode (NIS / NISN / ID / JSON QR)
+        raw_code = data.barcode.strip()
+        parsed_code = raw_code
+        if raw_code.startswith("{"):
+            try:
+                obj = _json.loads(raw_code)
+                parsed_code = str(obj.get("nis") or obj.get("nisn") or obj.get("id_student") or raw_code).strip()
+            except Exception:
+                pass
+
+        active_parts = [p for p in (extra.participants or []) if p.status == "aktif" and p.student]
+        matched_student = None
+        for p in active_parts:
+            st = p.student
+            if parsed_code in (str(st.nis or ""), str(st.nisn or ""), str(st.id or "")):
+                matched_student = st
+                break
+
+        if not matched_student:
+            raise ValueError(f"Siswa dengan kode '{parsed_code}' tidak terdaftar sebagai peserta aktif ekstrakurikuler ini.")
+
+        # 3. Verifikasi Wajah Asli (Anti-Spoofing) jika aktif
+        method_parts = ["BARCODE"]
+        if use_face:
+            if not data.face_image_base64:
+                raise ValueError("Foto wajah wajib diambil untuk verifikasi anti-spoofing.")
+            try:
+                from deepface import DeepFace
+                b64_data = data.face_image_base64.split(",")[-1]
+                img_bytes = base64.b64decode(b64_data)
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                    tmp.write(img_bytes)
+                    tmp_path = tmp.name
+                try:
+                    face_check = att_svc._extract_main_face_with_spoof(DeepFace, tmp_path)
+                    if not face_check.get("detected"):
+                        raise ValueError("Wajah tidak terdeteksi pada kamera. Pastikan wajah terlihat jelas.")
+                    if face_check.get("is_real") is False:
+                        raise ValueError("Deteksi muka palsu: Wajah terindikasi bukan wajah asli (foto/layar).")
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+            except ValueError:
+                raise
+            except Exception as ex:
+                raise ValueError(f"Gagal memverifikasi wajah: {str(ex)}")
+            method_parts.append("FACE")
+
+        if use_geo:
+            method_parts.append("GPS")
+
+        verification_method = "_".join(method_parts)
+        actor_id = (user_payload.get("sub") or user_payload.get("user_id")) if user_payload else None
+        full_name = f"{matched_student.first_name} {matched_student.last_name or ''}".strip()
+
+        existing = (
+            db.query(ExtracurricularAttendanceModel)
+            .filter(
+                ExtracurricularAttendanceModel.id_extracurricular == id_extracurricular,
+                ExtracurricularAttendanceModel.id_student == matched_student.id,
+                ExtracurricularAttendanceModel.meeting_date == target_date,
+            )
+            .first()
+        )
+        if existing:
+            existing.status = "HADIR"
+            existing.verification_method = verification_method
+            existing.verified_by = actor_id
+        else:
+            db.add(
+                ExtracurricularAttendanceModel(
+                    id_extracurricular=id_extracurricular,
+                    id_student=matched_student.id,
+                    id_school_information=extra.id_school_information,
+                    meeting_number=data.meeting_number,
+                    meeting_date=target_date,
+                    day=data.day,
+                    time_range=data.time_range,
+                    status="HADIR",
+                    notes=f"Scan {verification_method}",
+                    verification_method=verification_method,
+                    verified_by=actor_id,
+                )
+            )
+        db.commit()
+
+        return {
+            "id_student": matched_student.id,
+            "student_name": full_name,
+            "nis": matched_student.nis,
+            "status": "HADIR",
+            "verification_method": verification_method,
+            "message": f"{full_name} ({matched_student.nis}) berhasil dicatat HADIR ({verification_method}).",
+        }

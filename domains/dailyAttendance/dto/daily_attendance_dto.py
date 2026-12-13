@@ -19,11 +19,17 @@ class BatchDailyAttendanceCreateDto(BaseModel):
 
 class LetterTypeCreateDto(BaseModel):
     name: str = Field(min_length=2, max_length=100)
-    attendance_status: str = Field(default="IZIN", description="IZIN atau SAKIT")
+    attendance_status: str = Field(default="IZIN", description="IZIN, SAKIT, atau HADIR")
 
 
 class LetterTypeToggleDto(BaseModel):
     is_active: bool
+
+
+class LetterTypeUpdateDto(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    attendance_status: Optional[str] = Field(default=None, description="IZIN atau SAKIT")
+    is_active: Optional[bool] = None
 
 
 class LeaveLetterCreateDto(BaseModel):

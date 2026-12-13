@@ -1,9 +1,9 @@
 from sqlalchemy.sql.sqltypes import Date
 from sqlalchemy import Enum
 import uuid
-from sqlalchemy import Column, String, ForeignKey, Text, Boolean
+from sqlalchemy import Column, String, ForeignKey, Text, Boolean, text
 from sqlalchemy.orm import relationship
-from config.database.db import Base
+from config.database.db import Base, engine
 from common.consts.timestamps import Timestamps
 from domains.parent.parent_model import student_parent_association
 
@@ -30,6 +30,7 @@ class StudentModel(Base, Timestamps):
     rw = Column(String(10), nullable=True)
     birth_place = Column(String(50), nullable=True)
     birth_date = Column(Date, nullable=True)
+    blood_type = Column(String(10), nullable=True)
     zip_code = Column(String(5), nullable=True)
     phone_number = Column(String(20), nullable=True)
     address = Column(String(100), nullable=True)
@@ -49,3 +50,13 @@ class StudentModel(Base, Timestamps):
     # posts = relationship(
     #     "StudentPostModel", back_populates="student", cascade="all, delete-orphan"
     # )
+
+
+try:
+    with engine.connect() as conn:
+        cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM students"))]
+        if "blood_type" not in cols:
+            conn.execute(text("ALTER TABLE students ADD COLUMN blood_type VARCHAR(10) NULL"))
+            conn.commit()
+except Exception:
+    pass

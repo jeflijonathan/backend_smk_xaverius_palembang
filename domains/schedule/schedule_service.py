@@ -217,10 +217,7 @@ class ScheduleService:
                 db.query(ClassModel)
                 .filter(
                     ClassModel.deleted_at.is_(None),
-                    or_(
-                        ClassModel.id_school_information == id_school_information,
-                        ClassModel.details.any(ClassDetailModel.id_school_information == id_school_information),
-                    ),
+                    ClassModel.details.any(ClassDetailModel.id_school_information == id_school_information),
                 )
                 .all()
             )

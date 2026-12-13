@@ -12,6 +12,8 @@ from domains.extracurricular.dto.extracurricular_schema import (
     TpCreateRequest,
     TpUpdateRequest,
     BulkGradeSaveRequest,
+    ExtraAttendanceBatchRequest,
+    ExtraAttendanceScanRequest,
 )
 
 
@@ -342,6 +344,89 @@ class ExtracurricularController(
                 return cls.handle_success(
                     data=res, message="Nilai deskripsi berhasil disimpan"
                 )
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/{id_extracurricular}/attendance/meetings",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def get_attendance_meetings(
+            id_extracurricular: str,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_attendance_meetings(db, id_extracurricular, payload)
+                return cls.handle_success(data=data, message="Daftar pertemuan ekstrakurikuler berhasil dimuat")
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/{id_extracurricular}/attendance/sheet",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def get_attendance_sheet(
+            id_extracurricular: str,
+            meeting_date: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_attendance_sheet(db, id_extracurricular, meeting_date, payload)
+                return cls.handle_success(data=data, message="Lembar kehadiran ekstrakurikuler berhasil dimuat")
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/{id_extracurricular}/attendance/batch",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def save_attendance_batch(
+            id_extracurricular: str,
+            data: ExtraAttendanceBatchRequest,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.save_attendance_batch(db, id_extracurricular, data, payload)
+                return cls.handle_success(data=res, message="Kehadiran ekstrakurikuler berhasil disimpan")
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/{id_extracurricular}/attendance/scan",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def scan_attendance(
+            id_extracurricular: str,
+            data: ExtraAttendanceScanRequest,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.scan_attendance(db, id_extracurricular, data, payload)
+                return cls.handle_success(data=res, message=res.get("message", "Presensi berhasil"))
             except PermissionError as pe:
                 cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
             except ValueError as ve:

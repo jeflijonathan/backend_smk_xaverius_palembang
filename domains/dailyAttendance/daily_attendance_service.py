@@ -1061,7 +1061,7 @@ class DailyAttendanceService:
         if existing:
             raise ValueError(f"Jenis surat '{clean_name}' sudah terdaftar.")
         att_status = (payload.attendance_status or "IZIN").strip().upper()
-        if att_status not in ("IZIN", "SAKIT"):
+        if att_status not in ("IZIN", "SAKIT", "HADIR"):
             att_status = "IZIN"
         actor_id = (user_payload.get("sub") or user_payload.get("user_id")) if user_payload else None
         actor_name = self._get_actor_display_name(db, user_payload)
@@ -1094,6 +1094,70 @@ class DailyAttendanceService:
         db.commit()
         db.refresh(item)
         return self._serialize_letter_type(item)
+
+    def update_letter_type(
+        self,
+        db: Session,
+        id_letter_type: str,
+        payload: Any,
+        user_payload: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        self._ensure_table(db)
+        if not self._can_verify_leave(user_payload):
+            raise ValueError("Akses ditolak: Hanya Guru Piket atau staff berwenang yang dapat mengubah jenis surat.")
+        item = db.query(LetterTypeModel).filter(LetterTypeModel.id_letter_type == id_letter_type).first()
+        if not item:
+            raise ValueError("Jenis surat tidak ditemukan.")
+        if getattr(payload, "name", None) is not None:
+            clean_name = payload.name.strip()
+            if len(clean_name) < 2:
+                raise ValueError("Nama jenis surat minimal 2 karakter.")
+            dup = (
+                db.query(LetterTypeModel)
+                .filter(
+                    LetterTypeModel.name.ilike(clean_name),
+                    LetterTypeModel.id_letter_type != id_letter_type,
+                )
+                .first()
+            )
+            if dup:
+                raise ValueError(f"Jenis surat '{clean_name}' sudah terdaftar.")
+            item.name = clean_name
+        if getattr(payload, "attendance_status", None) is not None:
+            att_status = payload.attendance_status.strip().upper()
+            if att_status not in ("IZIN", "SAKIT", "HADIR"):
+                raise ValueError("Status kehadiran harus IZIN, SAKIT, atau HADIR.")
+            item.attendance_status = att_status
+        if getattr(payload, "is_active", None) is not None:
+            item.is_active = bool(payload.is_active)
+        db.commit()
+        db.refresh(item)
+        return self._serialize_letter_type(item)
+
+    def delete_letter_type(
+        self,
+        db: Session,
+        id_letter_type: str,
+        user_payload: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        self._ensure_table(db)
+        if not self._can_verify_leave(user_payload):
+            raise ValueError("Akses ditolak: Hanya Guru Piket atau staff berwenang yang dapat menghapus jenis surat.")
+        item = db.query(LetterTypeModel).filter(LetterTypeModel.id_letter_type == id_letter_type).first()
+        if not item:
+            raise ValueError("Jenis surat tidak ditemukan.")
+        used = (
+            db.query(LeaveLetterModel)
+            .filter(LeaveLetterModel.id_letter_type == id_letter_type)
+            .first()
+        )
+        if used:
+            raise ValueError(
+                "Jenis surat ini sudah digunakan pada data pengajuan surat izin. Nonaktifkan saja jika tidak ingin dipakai lagi."
+            )
+        db.delete(item)
+        db.commit()
+        return {"deleted": True, "id_letter_type": id_letter_type}
 
     def get_leave_form_context(
         self,
@@ -1652,3 +1716,223 @@ class DailyAttendanceService:
         stu_obj = db.query(StudentModel).filter(StudentModel.id == letter.id_student).first()
         cls_obj = db.query(ClassModel).filter(ClassModel.id == letter.id_class).first()
         return self._serialize_leave_letter(letter, lt, stu_obj, cls_obj)
+
+
+    def export_kesiswaan_excel(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: Optional[str] = None,
+        semester: str = "ALL",
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> bytes:
+        """Export Rekapitulasi Kehadiran Siswa (.xlsx) dengan Sheet Rekap Siswa & Grafik Absensi Bulanan."""
+        from io import BytesIO
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+        from openpyxl.chart import BarChart, Reference
+
+        dashboard = self.get_kesiswaan_dashboard(
+            db,
+            id_school_information=id_school_information,
+            id_class=id_class,
+            semester=semester,
+            user_payload=user_payload,
+        )
+
+        wb = Workbook()
+        thin_side = Side(style="thin", color="000000")
+        cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+        # ── SHEET 1: REKAP SISWA ─────────────────────────────────────────────
+        ws1 = wb.active
+        ws1.title = "Rekap Kehadiran Siswa"
+
+        kelas_label = "Semua Kelas"
+        sel_cls_id = dashboard.get("selected_class_id")
+        if sel_cls_id and sel_cls_id != "ALL":
+            found_cls = next((c for c in dashboard.get("classes", []) if c["id_class"] == sel_cls_id), None)
+            if found_cls:
+                kelas_label = found_cls["name"]
+
+        periode_label = dashboard.get("periode") or "-"
+        sem_label = dashboard.get("semester") or "ALL"
+        sem_suffix = f" ({sem_label})" if sem_label in ("GANJIL", "GENAP") else ""
+
+        ws1["A2"] = "REKAPITULASI KEHADIRAN SISWA"
+        ws1["A2"].font = Font(name="Calibri", size=13, bold=True)
+        ws1["A4"] = f"KELAS          : {kelas_label}"
+        ws1["A4"].font = Font(name="Calibri", size=11, bold=True)
+        ws1["F4"] = f"TAHUN PELAJARAN {periode_label}{sem_suffix}"
+        ws1["F4"].font = Font(name="Calibri", size=11, bold=True)
+
+        header_fill = PatternFill(start_color="00B0F0", end_color="00B0F0", fill_type="solid")
+        header_font = Font(name="Calibri", size=11, bold=True, color="000000")
+        center_align = Alignment(horizontal="center", vertical="center")
+        left_align = Alignment(horizontal="left", vertical="center")
+
+        ws1["A5"] = "NO"
+        ws1["B5"] = "NIS"
+        ws1["C5"] = "NISN"
+        ws1["D5"] = "NAMA"
+        ws1["E5"] = "L/P"
+        ws1["F5"] = "JUMLAH"
+        ws1["F6"] = "I"
+        ws1["G6"] = "S"
+        ws1["H6"] = "A"
+
+        for col_letter in ("A", "B", "C", "D", "E"):
+            ws1.merge_cells(f"{col_letter}5:{col_letter}6")
+        ws1.merge_cells("F5:H5")
+
+        for r in (5, 6):
+            for c in range(1, 9):
+                cell = ws1.cell(row=r, column=c)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = center_align
+                cell.border = cell_border
+
+        students = dashboard.get("student_recap", [])
+        row_idx = 7
+        for st in students:
+            vals = [
+                st.get("no"),
+                st.get("nis") or "-",
+                st.get("nisn") or "0",
+                st.get("name") or "-",
+                st.get("gender") or "-",
+                st.get("izin") if st.get("izin", 0) > 0 else "-",
+                st.get("sakit") if st.get("sakit", 0) > 0 else "-",
+                st.get("alpa") if st.get("alpa", 0) > 0 else "-",
+            ]
+            for col_i, v in enumerate(vals, start=1):
+                c = ws1.cell(row=row_idx, column=col_i, value=v)
+                c.border = cell_border
+                c.font = Font(name="Calibri", size=10)
+                c.alignment = left_align if col_i == 4 else center_align
+            row_idx += 1
+
+        col_widths_1 = {"A": 6, "B": 13, "C": 14, "D": 32, "E": 7, "F": 8, "G": 8, "H": 8}
+        for col_l, w in col_widths_1.items():
+            ws1.column_dimensions[col_l].width = w
+
+        # ── SHEET 2: GRAFIK ABSENSI SISWA ────────────────────────────────────
+        ws2 = wb.create_sheet(title="Grafik Absensi")
+        ws2.merge_cells("F1:M1")
+        ws2["F1"] = "GRAFIK ABSENSI SISWA"
+        ws2["F1"].font = Font(name="Calibri", size=16, bold=True, color="C00000")
+        ws2["F1"].alignment = center_align
+
+        green_fill = PatternFill(start_color="92D050", end_color="92D050", fill_type="solid")
+        orange_fill = PatternFill(start_color="ED7D31", end_color="ED7D31", fill_type="solid")
+        blue_fill = PatternFill(start_color="5B9BD5", end_color="5B9BD5", fill_type="solid")
+        lime_fill = PatternFill(start_color="A9D08E", end_color="A9D08E", fill_type="solid")
+        cyan_fill = PatternFill(start_color="00B0F0", end_color="00B0F0", fill_type="solid")
+
+        ws2["B3"] = "BULAN"
+        ws2.merge_cells("B3:B4")
+        ws2["C3"] = "JUMLAH ABSEN"
+        ws2.merge_cells("C3:F3")
+        ws2["C4"] = "I"
+        ws2["D4"] = "S"
+        ws2["E4"] = "A"
+        ws2["F4"] = "JUMLAH"
+
+        for r in (3, 4):
+            for c in range(2, 7):
+                cell = ws2.cell(row=r, column=c)
+                cell.fill = green_fill
+                cell.font = Font(name="Calibri", size=10, bold=True)
+                cell.alignment = center_align
+                cell.border = cell_border
+
+        monthly = dashboard.get("monthly_recap", [])
+        m_start = 5
+        m_row = m_start
+        for item in monthly:
+            c_month = ws2.cell(row=m_row, column=2, value=item.get("label") or item.get("short_label"))
+            c_month.font = Font(name="Calibri", size=10)
+            c_month.alignment = left_align
+            c_month.border = cell_border
+
+            c_i = ws2.cell(row=m_row, column=3, value=int(item.get("izin", 0)))
+            c_i.fill = orange_fill
+            c_i.alignment = center_align
+            c_i.border = cell_border
+            c_i.number_format = '0;-0;"-";@'
+
+            c_s = ws2.cell(row=m_row, column=4, value=int(item.get("sakit", 0)))
+            c_s.fill = blue_fill
+            c_s.alignment = center_align
+            c_s.border = cell_border
+            c_s.number_format = '0;-0;"-";@'
+
+            c_a = ws2.cell(row=m_row, column=5, value=int(item.get("alpa", 0)))
+            c_a.fill = lime_fill
+            c_a.alignment = center_align
+            c_a.border = cell_border
+            c_a.number_format = '0;-0;"-";@'
+
+            c_jml = ws2.cell(row=m_row, column=6, value=f"=SUM(C{m_row}:E{m_row})")
+            c_jml.fill = cyan_fill
+            c_jml.font = Font(name="Calibri", size=10, bold=True)
+            c_jml.alignment = center_align
+            c_jml.border = cell_border
+
+            m_row += 1
+
+        if monthly:
+            from openpyxl.chart import Series
+            from openpyxl.chart.axis import ChartLines
+            from openpyxl.chart.shapes import GraphicalProperties
+
+            chart = BarChart()
+            chart.type = "col"
+            chart.style = 10
+            chart.grouping = "stacked"
+            chart.overlap = 100
+            chart.gapWidth = 100
+            chart.title = "GRAFIK ABSENSI SISWA"
+            chart.title.overlay = False
+
+            chart.legend.position = "b"
+            chart.legend.overlay = False
+
+            chart.x_axis.delete = False
+            chart.y_axis.delete = False
+            chart.x_axis.tickLblPos = "low"
+            chart.y_axis.tickLblPos = "nextTo"
+            chart.y_axis.scaling.min = 0
+            gl = ChartLines()
+            gl.spPr = GraphicalProperties()
+            gl.spPr.ln.solidFill = "D9D9D9"
+            chart.y_axis.majorGridlines = gl
+
+            chart.width = 22
+            chart.height = 12
+
+            cats_ref = Reference(ws2, min_col=2, min_row=5, max_row=m_row - 1)
+            series_specs = [
+                (3, "JUMLAH ABSEN I", "4BACC6"),
+                (4, "JUMLAH ABSEN S", "C0504D"),
+                (5, "JUMLAH ABSEN A", "9BBB59"),
+                (6, "JUMLAH ABSEN JUMLAH", "8064A2"),
+            ]
+            for col_idx, s_title, hex_color in series_specs:
+                vals_ref = Reference(ws2, min_col=col_idx, min_row=5, max_row=m_row - 1)
+                s = Series(vals_ref, title=s_title)
+                s.graphicalProperties.solidFill = hex_color
+                s.graphicalProperties.line.noFill = True
+                chart.series.append(s)
+
+            chart.set_categories(cats_ref)
+            ws2.add_chart(chart, "H3")
+
+        col_widths_2 = {"B": 16, "C": 8, "D": 8, "E": 8, "F": 10}
+        for col_l, w in col_widths_2.items():
+            ws2.column_dimensions[col_l].width = w
+
+        buf = BytesIO()
+        wb.save(buf)
+        return buf.getvalue()

@@ -110,6 +110,7 @@ class StudentService:
             "gender": student_data.gender if student_data.gender in ("L", "P") else "L",
             "birth_place": student_data.birth_place or None,
             "birth_date": student_data.birth_date or None,
+            "blood_type": student_data.blood_type or None,
             "address": student_data.address or None,
             "rt": student_data.rt or None,
             "rw": student_data.rw or None,
@@ -199,7 +200,7 @@ class StudentService:
 
         valid_student_cols = {
             "nis", "nisn", "nik", "first_name", "last_name", "gender",
-            "rt", "rw", "birth_place", "birth_date", "zip_code",
+            "rt", "rw", "birth_place", "birth_date", "blood_type", "zip_code",
             "address", "status", "email", "phone_number", "profile_url"
         }
         profile_data = {k: v for k, v in clean_update_data.items() if k in valid_student_cols}

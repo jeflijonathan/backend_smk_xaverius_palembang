@@ -134,6 +134,10 @@ class ClassService:
         )
 
         if existing_master:
+            if not payload.get("id_school_information"):
+                raise ValueError(
+                    f"Master kelas '{existing_master.name}' untuk jurusan ini sudah terdaftar."
+                )
             # Jangan buat duplikat di table classes; cukup tambahkan/update detail_kelas untuk periode ini
             self._upsert_class_detail(
                 db,
@@ -197,6 +201,9 @@ class ClassService:
         )
 
     def upsert_detail(self, db: Session, id_class: str, data: ClassDetailCreate) -> ClassDetailModel:
+        cls_obj = self.get_by_id(db, id_class)
+        if not cls_obj:
+            raise ValueError("Master kelas tidak ditemukan.")
         self._validate_unique_guardian(
             db,
             guardian_id=data.id_class_guardian,
@@ -214,6 +221,10 @@ class ClassService:
         det = db.query(ClassDetailModel).filter(ClassDetailModel.id_detail_kelas == id_detail_kelas).first()
         if not det:
             return False
+        cls_obj = db.query(ClassModel).filter(ClassModel.id_class == det.id_class).first()
+        if cls_obj and cls_obj.id_school_information == det.id_school_information:
+            cls_obj.id_school_information = None
+            cls_obj.id_class_guardian = None
         db.delete(det)
         db.commit()
         return True

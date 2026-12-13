@@ -8,6 +8,7 @@ from domains.dailyAttendance.dto.daily_attendance_dto import (
     BatchDailyAttendanceCreateDto,
     LetterTypeCreateDto,
     LetterTypeToggleDto,
+    LetterTypeUpdateDto,
     LeaveLetterCreateDto,
     LeaveLetterVerifyDto,
     LeaveLetterUpdateDto,
@@ -275,6 +276,49 @@ class DailyAttendanceController(
                 cls.handle_error(detail=str(error))
 
         @cls.router.get(
+            "/kesiswaan-dashboard/export-excel",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([
+                "kesiswaan",
+                "wali_kelas",
+                "walikelas",
+                "kepala_sekolah",
+                "kurikulum",
+                "guru_piket",
+                "tu",
+                "admin",
+                "superadmin",
+            ]))],
+        )
+        def export_kesiswaan_excel(
+            id_school_information: str = Query(...),
+            id_class: Optional[str] = Query(None),
+            semester: str = Query("ALL"),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            from fastapi.responses import Response
+            try:
+                content = _daily_service.export_kesiswaan_excel(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    semester=semester,
+                    user_payload=user_payload,
+                )
+                return Response(
+                    content=content,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={
+                        "Content-Disposition": 'attachment; filename="Rekapitulasi_Kehadiran_Siswa.xlsx"'
+                    },
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
             "/letter-types",
             status_code=status.HTTP_200_OK,
             dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
@@ -322,6 +366,43 @@ class DailyAttendanceController(
             try:
                 data = _daily_service.toggle_letter_type(db, id_letter_type, payload.is_active, user_payload)
                 return cls.handle_success(data=data, message="Status jenis surat berhasil diperbarui.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.patch(
+            "/letter-types/{id_letter_type}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_VERIFY_ROLES))],
+        )
+        def update_letter_type(
+            id_letter_type: str,
+            payload: LetterTypeUpdateDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.update_letter_type(db, id_letter_type, payload, user_payload)
+                return cls.handle_success(data=data, message="Jenis surat berhasil diperbarui.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.delete(
+            "/letter-types/{id_letter_type}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(LEAVE_LETTER_VERIFY_ROLES))],
+        )
+        def delete_letter_type(
+            id_letter_type: str,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.delete_letter_type(db, id_letter_type, user_payload)
+                return cls.handle_success(data=data, message="Jenis surat berhasil dihapus.")
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as error:

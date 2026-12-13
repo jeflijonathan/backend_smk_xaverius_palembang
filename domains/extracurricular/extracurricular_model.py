@@ -5,12 +5,13 @@ from sqlalchemy import (
     String,
     Integer,
     Text,
+    Date,
     DateTime,
     ForeignKey,
     UniqueConstraint,
 )
 from sqlalchemy.orm import relationship, synonym
-from config.database.db import Base
+from config.database.db import Base, engine
 from common.consts.timestamps import Timestamps
 
 
@@ -185,3 +186,53 @@ class ExtracurricularGradeModel(Base, Timestamps):
     )
     tp = relationship("ExtracurricularTpModel", foreign_keys=[id_tp])
     inputter = relationship("EmployeeModel", foreign_keys=[diinput_oleh])
+
+
+class ExtracurricularAttendanceModel(Base, Timestamps):
+    __tablename__ = "extracurricular_attendances"
+    __table_args__ = (
+        UniqueConstraint(
+            "id_extracurricular",
+            "id_student",
+            "meeting_date",
+            name="uq_ekstra_att_student_date",
+        ),
+    )
+
+    id_attendance = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    id = synonym("id_attendance")
+
+    id_extracurricular = Column(
+        String(36),
+        ForeignKey("extracurriculars.id_extracurricular", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    id_student = Column(
+        String(36),
+        ForeignKey("students.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    meeting_number = Column(Integer, nullable=False, default=1)
+    meeting_date = Column(Date, nullable=False, index=True)
+    day = Column(String(30), nullable=True)
+    time_range = Column(String(50), nullable=True)
+    status = Column(String(20), nullable=False, default="HADIR")  # HADIR | SAKIT | IZIN | ALPA
+    notes = Column(Text, nullable=True)
+    verification_method = Column(String(40), nullable=True, default="MANUAL")
+    verified_by = Column(String(100), nullable=True)
+
+    student = relationship("StudentModel", foreign_keys=[id_student])
+
+
+try:
+    ExtracurricularAttendanceModel.__table__.create(bind=engine, checkfirst=True)
+except Exception:
+    pass

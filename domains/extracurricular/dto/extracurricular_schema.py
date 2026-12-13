@@ -50,3 +50,30 @@ class GradeItemInput(BaseModel):
 
 class BulkGradeSaveRequest(BaseModel):
     grades: List[GradeItemInput] = Field(..., min_length=1)
+
+
+class ExtraAttendanceItemInput(BaseModel):
+    id_student: str
+    status: str = Field(default="HADIR", description="HADIR / SAKIT / IZIN / ALPA")
+    notes: Optional[str] = None
+
+
+class ExtraAttendanceBatchRequest(BaseModel):
+    meeting_date: str = Field(..., description="Format YYYY-MM-DD")
+    meeting_number: int = Field(default=1, ge=1)
+    day: Optional[str] = None
+    time_range: Optional[str] = None
+    attendances: List[ExtraAttendanceItemInput]
+
+
+class ExtraAttendanceScanRequest(BaseModel):
+    meeting_date: str = Field(..., description="Format YYYY-MM-DD")
+    meeting_number: int = Field(default=1, ge=1)
+    day: Optional[str] = None
+    time_range: Optional[str] = None
+    barcode: str = Field(..., min_length=1)
+    face_image_base64: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    use_face_verification: Optional[bool] = None
+    use_geolocation: Optional[bool] = None

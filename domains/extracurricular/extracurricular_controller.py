@@ -14,6 +14,7 @@ from domains.extracurricular.dto.extracurricular_schema import (
     BulkGradeSaveRequest,
     ExtraAttendanceBatchRequest,
     ExtraAttendanceScanRequest,
+    ExtraAttendanceSessionStatusRequest,
 )
 
 
@@ -406,6 +407,27 @@ class ExtracurricularController(
             try:
                 res = _service.save_attendance_batch(db, id_extracurricular, data, payload)
                 return cls.handle_success(data=res, message="Kehadiran ekstrakurikuler berhasil disimpan")
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.put(
+            "/{id_extracurricular}/attendance/session-status",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def update_attendance_session_status(
+            id_extracurricular: str,
+            data: ExtraAttendanceSessionStatusRequest,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.update_attendance_session_status(db, id_extracurricular, data, payload)
+                return cls.handle_success(data=res, message="Status buka/tutup form kehadiran berhasil diperbarui")
             except PermissionError as pe:
                 cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
             except ValueError as ve:

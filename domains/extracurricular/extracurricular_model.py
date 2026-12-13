@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from sqlalchemy import (
+    Boolean,
     Column,
     String,
     Integer,
@@ -232,7 +233,34 @@ class ExtracurricularAttendanceModel(Base, Timestamps):
     student = relationship("StudentModel", foreign_keys=[id_student])
 
 
+class ExtracurricularAttendanceSessionModel(Base, Timestamps):
+    __tablename__ = "extracurricular_attendance_sessions"
+    __table_args__ = (
+        UniqueConstraint(
+            "id_extracurricular",
+            "meeting_date",
+            name="uq_ekstra_att_session_date",
+        ),
+    )
+
+    id_session = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    id = synonym("id_session")
+
+    id_extracurricular = Column(
+        String(36),
+        ForeignKey("extracurriculars.id_extracurricular", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    meeting_date = Column(Date, nullable=False, index=True)
+    meeting_number = Column(Integer, nullable=False, default=1)
+    is_open = Column(Boolean, nullable=False, default=True)
+    close_at = Column(DateTime, nullable=True)
+    updated_by = Column(String(100), nullable=True)
+
+
 try:
     ExtracurricularAttendanceModel.__table__.create(bind=engine, checkfirst=True)
+    ExtracurricularAttendanceSessionModel.__table__.create(bind=engine, checkfirst=True)
 except Exception:
     pass

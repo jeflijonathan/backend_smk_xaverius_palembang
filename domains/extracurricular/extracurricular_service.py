@@ -752,6 +752,11 @@ class ExtracurricularService:
 
         cal_days.sort(key=lambda x: x["date"])
 
+        from domains.extracurricular.extracurricular_model import (
+            ExtracurricularAttendanceModel,
+            ExtracurricularAttendanceSessionModel,
+        )
+
         # Hitung total peserta aktif & rekap pertemuan yang sudah dicatat
         active_participants = [p for p in (extra.participants or []) if p.status == "aktif"]
         total_participants = len(active_participants)
@@ -766,6 +771,15 @@ class ExtracurricularService:
             d_str = a.meeting_date.isoformat() if a.meeting_date else ""
             att_by_date.setdefault(d_str, []).append(a)
 
+        session_rows = (
+            db.query(ExtracurricularAttendanceSessionModel)
+            .filter(ExtracurricularAttendanceSessionModel.id_extracurricular == id_extracurricular)
+            .all()
+        )
+        session_by_date = {
+            (s.meeting_date.isoformat() if s.meeting_date else ""): s for s in session_rows
+        }
+
         meetings: List[Dict[str, Any]] = []
         pertemuan_ke = 1
         for cday in cal_days:
@@ -776,6 +790,7 @@ class ExtracurricularService:
             d_str = cday["date"]
             recs = att_by_date.get(d_str, [])
             hadir_cnt = sum(1 for r in recs if r.status == "HADIR")
+            ses_eval = self._evaluate_session_open(session_by_date.get(d_str))
             meetings.append(
                 {
                     "pertemuan_ke": pertemuan_ke,
@@ -788,6 +803,10 @@ class ExtracurricularService:
                     "recorded_count": len(recs),
                     "hadir_count": hadir_cnt,
                     "total_participants": total_participants,
+                    "is_open": ses_eval["is_open"],
+                    "raw_is_open": ses_eval["raw_is_open"],
+                    "close_at": ses_eval["close_at"],
+                    "closed_reason": ses_eval["closed_reason"],
                 }
             )
             pertemuan_ke += 1
@@ -812,7 +831,10 @@ class ExtracurricularService:
     ) -> Dict[str, Any]:
         """Ambil daftar peserta aktif beserta status kehadirannya pada tanggal pertemuan."""
         from datetime import datetime as dt_cls
-        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+        from domains.extracurricular.extracurricular_model import (
+            ExtracurricularAttendanceModel,
+            ExtracurricularAttendanceSessionModel,
+        )
 
         self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
         extra = self.repo.find_by_id(db, id_extracurricular)
@@ -823,6 +845,16 @@ class ExtracurricularService:
             target_date = dt_cls.strptime(meeting_date, "%Y-%m-%d").date()
         except ValueError:
             raise ValueError("Format tanggal tidak valid (gunakan YYYY-MM-DD).")
+
+        session_row = (
+            db.query(ExtracurricularAttendanceSessionModel)
+            .filter(
+                ExtracurricularAttendanceSessionModel.id_extracurricular == id_extracurricular,
+                ExtracurricularAttendanceSessionModel.meeting_date == target_date,
+            )
+            .first()
+        )
+        ses_eval = self._evaluate_session_open(session_row)
 
         participants = [p for p in (extra.participants or []) if p.status == "aktif"]
         existing_rows = (
@@ -865,7 +897,116 @@ class ExtracurricularService:
             "id_extracurricular": id_extracurricular,
             "meeting_date": meeting_date,
             "total_participants": len(items),
+            "is_open": ses_eval["is_open"],
+            "raw_is_open": ses_eval["raw_is_open"],
+            "close_at": ses_eval["close_at"],
+            "closed_reason": ses_eval["closed_reason"],
             "students": items,
+        }
+
+    @staticmethod
+    def _evaluate_session_open(session_row: Any) -> Dict[str, Any]:
+        from datetime import datetime as dt_cls
+
+        if not session_row:
+            return {
+                "is_open": True,
+                "raw_is_open": True,
+                "close_at": None,
+                "closed_reason": None,
+            }
+        raw_open = bool(session_row.is_open)
+        close_at_dt = session_row.close_at
+        close_at_iso = close_at_dt.strftime("%Y-%m-%dT%H:%M") if close_at_dt else None
+
+        if not raw_open:
+            return {
+                "is_open": False,
+                "raw_is_open": False,
+                "close_at": close_at_iso,
+                "closed_reason": "Form kehadiran pertemuan ini sedang ditutup oleh pembina.",
+            }
+        if close_at_dt and dt_cls.now() > close_at_dt:
+            return {
+                "is_open": False,
+                "raw_is_open": raw_open,
+                "close_at": close_at_iso,
+                "closed_reason": f"Form kehadiran sudah melewati batas waktu tutup ({close_at_dt.strftime('%d-%m-%Y %H:%M')}).",
+            }
+        return {
+            "is_open": True,
+            "raw_is_open": raw_open,
+            "close_at": close_at_iso,
+            "closed_reason": None,
+        }
+
+    def update_attendance_session_status(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        data: Any,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Buka / tutup form kehadiran pertemuan beserta tanggal & jam tutupnya."""
+        from datetime import datetime as dt_cls
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceSessionModel
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        try:
+            target_date = dt_cls.strptime(data.meeting_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("Format tanggal pertemuan tidak valid (gunakan YYYY-MM-DD).")
+
+        close_at_dt = None
+        if data.close_at:
+            raw_ca = str(data.close_at).strip()
+            for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    parsed = dt_cls.strptime(raw_ca, fmt)
+                    if fmt == "%Y-%m-%d":
+                        parsed = parsed.replace(hour=23, minute=59, second=59)
+                    close_at_dt = parsed
+                    break
+                except ValueError:
+                    continue
+            if close_at_dt is None:
+                raise ValueError("Format tanggal tutup form tidak valid.")
+
+        actor_id = (user_payload.get("sub") or user_payload.get("user_id")) if user_payload else None
+        row = (
+            db.query(ExtracurricularAttendanceSessionModel)
+            .filter(
+                ExtracurricularAttendanceSessionModel.id_extracurricular == id_extracurricular,
+                ExtracurricularAttendanceSessionModel.meeting_date == target_date,
+            )
+            .first()
+        )
+        if row:
+            row.is_open = bool(data.is_open)
+            row.close_at = close_at_dt
+            row.meeting_number = data.meeting_number
+            row.updated_by = actor_id
+        else:
+            row = ExtracurricularAttendanceSessionModel(
+                id_extracurricular=id_extracurricular,
+                meeting_date=target_date,
+                meeting_number=data.meeting_number,
+                is_open=bool(data.is_open),
+                close_at=close_at_dt,
+                updated_by=actor_id,
+            )
+            db.add(row)
+        db.commit()
+        db.refresh(row)
+        eval_res = self._evaluate_session_open(row)
+        return {
+            "id_extracurricular": id_extracurricular,
+            "meeting_date": data.meeting_date,
+            **eval_res,
         }
 
     def save_attendance_batch(
@@ -944,7 +1085,10 @@ class ExtracurricularService:
         import tempfile
         import os
         from datetime import datetime as dt_cls
-        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+        from domains.extracurricular.extracurricular_model import (
+            ExtracurricularAttendanceModel,
+            ExtracurricularAttendanceSessionModel,
+        )
         from domains.attendance.attendance_service import StudentAttendanceService
         from domains.student.student_model import StudentModel
 
@@ -957,6 +1101,18 @@ class ExtracurricularService:
             raise ValueError("Ekstrakurikuler tidak ditemukan.")
 
         target_date = dt_cls.strptime(data.meeting_date, "%Y-%m-%d").date()
+
+        session_row = (
+            db.query(ExtracurricularAttendanceSessionModel)
+            .filter(
+                ExtracurricularAttendanceSessionModel.id_extracurricular == id_extracurricular,
+                ExtracurricularAttendanceSessionModel.meeting_date == target_date,
+            )
+            .first()
+        )
+        ses_eval = self._evaluate_session_open(session_row)
+        if not ses_eval["is_open"]:
+            raise ValueError(ses_eval["closed_reason"] or "Form kehadiran pertemuan ini sedang ditutup.")
         att_svc = StudentAttendanceService()
         settings = att_svc.get_settings(db, user_payload)
 

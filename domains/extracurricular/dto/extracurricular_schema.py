@@ -77,3 +77,10 @@ class ExtraAttendanceScanRequest(BaseModel):
     longitude: Optional[float] = None
     use_face_verification: Optional[bool] = None
     use_geolocation: Optional[bool] = None
+
+
+class ExtraAttendanceSessionStatusRequest(BaseModel):
+    meeting_date: str = Field(..., description="Format YYYY-MM-DD")
+    meeting_number: int = Field(default=1, ge=1)
+    is_open: bool = Field(default=True)
+    close_at: Optional[str] = None

@@ -680,15 +680,77 @@ class ExtracurricularService:
                     "jp": r.jp or "-",
                 }
 
-        # Ambil hari efektif dari kalender akademik
-        cal_q = db.query(AcademicCalendarModel).filter(
-            AcademicCalendarModel.id_school_information == extra.id_school_information,
-            AcademicCalendarModel.is_holiday.is_(False),
+        # Ambil hari efektif dari kalender akademik (JSON calendar_data)
+        import json as _json
+        import re as _re
+        from datetime import date as _date
+        from domains.schoolInformation.school_information_model import SchoolInformationModel
+
+        DAY_NAMES_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+        cal_record = (
+            db.query(AcademicCalendarModel)
+            .filter(AcademicCalendarModel.id_school_information == extra.id_school_information)
+            .first()
         )
-        if extra.semester:
-            sem_val = extra.semester.strip().upper()
-            cal_q = cal_q.filter(AcademicCalendarModel.semester == sem_val)
-        cal_days = cal_q.order_by(AcademicCalendarModel.date.asc()).all()
+        if not cal_record:
+            si = (
+                db.query(SchoolInformationModel)
+                .filter(SchoolInformationModel.id_school_information == extra.id_school_information)
+                .first()
+            )
+            if si and si.periode:
+                m = _re.search(r"(\d{4}[/-]\d{4})", si.periode)
+                if m:
+                    yr = m.group(1)
+                    cal_record = (
+                        db.query(AcademicCalendarModel)
+                        .filter(
+                            AcademicCalendarModel.academic_year.in_(
+                                [yr, yr.replace("/", "-"), yr.replace("-", "/")]
+                            )
+                        )
+                        .first()
+                    )
+
+        cal_days: List[Dict[str, str]] = []
+        target_sem = (extra.semester or "").strip().upper()
+        if cal_record and cal_record.calendar_data:
+            try:
+                cal_json = (
+                    _json.loads(cal_record.calendar_data)
+                    if isinstance(cal_record.calendar_data, str)
+                    else cal_record.calendar_data
+                )
+                for sem in cal_json.get("semesters", []):
+                    sem_name = str(sem.get("name") or sem.get("semester") or "").strip().upper()
+                    if target_sem and sem_name and target_sem not in sem_name:
+                        continue
+                    for month in sem.get("months", []):
+                        yr = int(month.get("year") or 0)
+                        mo = int(month.get("month_number") or 0)
+                        if not yr or not mo:
+                            continue
+                        for day_key, cell in (month.get("cells") or {}).items():
+                            if not isinstance(cell, dict) or not cell.get("valid"):
+                                continue
+                            if not cell.get("is_effective", True):
+                                continue
+                            try:
+                                d_obj = _date(yr, mo, int(day_key))
+                            except Exception:
+                                continue
+                            day_name = DAY_NAMES_ID[d_obj.weekday()]
+                            cal_days.append(
+                                {
+                                    "date": d_obj.isoformat(),
+                                    "day": day_name,
+                                    "semester": sem_name or target_sem or "GANJIL",
+                                }
+                            )
+            except Exception:
+                pass
+
+        cal_days.sort(key=lambda x: x["date"])
 
         # Hitung total peserta aktif & rekap pertemuan yang sudah dicatat
         active_participants = [p for p in (extra.participants or []) if p.status == "aktif"]
@@ -707,21 +769,21 @@ class ExtracurricularService:
         meetings: List[Dict[str, Any]] = []
         pertemuan_ke = 1
         for cday in cal_days:
-            c_day_lower = (cday.day or "").strip().lower()
+            c_day_lower = (cday["day"] or "").strip().lower()
             if day_slot_map and c_day_lower not in day_slot_map:
                 continue
-            slot_info = day_slot_map.get(c_day_lower, {"day": cday.day, "time_range": "-", "jp": "-"})
-            d_str = cday.date.isoformat()
+            slot_info = day_slot_map.get(c_day_lower, {"day": cday["day"], "time_range": "-", "jp": "-"})
+            d_str = cday["date"]
             recs = att_by_date.get(d_str, [])
             hadir_cnt = sum(1 for r in recs if r.status == "HADIR")
             meetings.append(
                 {
                     "pertemuan_ke": pertemuan_ke,
                     "date": d_str,
-                    "day": cday.day or slot_info["day"],
+                    "day": cday["day"] or slot_info["day"],
                     "time_range": slot_info["time_range"],
                     "jp": slot_info["jp"],
-                    "semester": cday.semester,
+                    "semester": cday["semester"],
                     "is_recorded": len(recs) > 0,
                     "recorded_count": len(recs),
                     "hadir_count": hadir_cnt,
@@ -884,8 +946,12 @@ class ExtracurricularService:
         from datetime import datetime as dt_cls
         from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
         from domains.attendance.attendance_service import StudentAttendanceService
+        from domains.student.student_model import StudentModel
 
-        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        is_student = self._is_student_role(user_payload)
+        if not is_student:
+            self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+
         extra = self.repo.find_by_id(db, id_extracurricular)
         if not extra:
             raise ValueError("Ekstrakurikuler tidak ditemukan.")
@@ -919,26 +985,56 @@ class ExtracurricularService:
                         f"Lokasi berada di luar radius yang diizinkan ({int(dist)}m > {int(max_rad)}m)."
                     )
 
-        # 2. Cari siswa peserta berdasarkan barcode (NIS / NISN / ID / JSON QR)
-        raw_code = data.barcode.strip()
-        parsed_code = raw_code
-        if raw_code.startswith("{"):
-            try:
-                obj = _json.loads(raw_code)
-                parsed_code = str(obj.get("nis") or obj.get("nisn") or obj.get("id_student") or raw_code).strip()
-            except Exception:
-                pass
-
+        # 2. Cari siswa peserta (self-scan siswa vs scan NIS/NISN oleh pembina)
         active_parts = [p for p in (extra.participants or []) if p.status == "aktif" and p.student]
         matched_student = None
-        for p in active_parts:
-            st = p.student
-            if parsed_code in (str(st.nis or ""), str(st.nisn or ""), str(st.id or "")):
-                matched_student = st
-                break
 
-        if not matched_student:
-            raise ValueError(f"Siswa dengan kode '{parsed_code}' tidak terdaftar sebagai peserta aktif ekstrakurikuler ini.")
+        if is_student:
+            uid = (user_payload.get("sub") or user_payload.get("user_id")) if user_payload else None
+            if not uid:
+                raise PermissionError("Akun siswa tidak teridentifikasi.")
+            student_row = db.query(StudentModel).filter(StudentModel.user_id == uid).first()
+            if not student_row:
+                raise ValueError("Profil siswa tidak ditemukan untuk akun ini.")
+
+            raw_code = (data.barcode or "").strip()
+            if raw_code.startswith("{"):
+                try:
+                    obj = _json.loads(raw_code)
+                    qr_extra_id = obj.get("id_extracurricular")
+                    if qr_extra_id and str(qr_extra_id) != str(id_extracurricular):
+                        raise ValueError("QR Code bukan untuk ekstrakurikuler yang dipilih.")
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+
+            for p in active_parts:
+                if p.student and str(p.student.id) == str(student_row.id):
+                    matched_student = p.student
+                    break
+            if not matched_student:
+                raise ValueError("Anda tidak terdaftar sebagai peserta aktif ekstrakurikuler ini.")
+        else:
+            raw_code = (data.barcode or "").strip()
+            if not raw_code:
+                raise ValueError("Kode barcode / NIS / NISN wajib diisi.")
+            parsed_code = raw_code
+            if raw_code.startswith("{"):
+                try:
+                    obj = _json.loads(raw_code)
+                    parsed_code = str(obj.get("nis") or obj.get("nisn") or obj.get("id_student") or raw_code).strip()
+                except Exception:
+                    pass
+
+            for p in active_parts:
+                st = p.student
+                if parsed_code in (str(st.nis or ""), str(st.nisn or ""), str(st.id or "")):
+                    matched_student = st
+                    break
+
+            if not matched_student:
+                raise ValueError(f"Siswa dengan kode '{parsed_code}' tidak terdaftar sebagai peserta aktif ekstrakurikuler ini.")
 
         # 3. Verifikasi Wajah Asli (Anti-Spoofing) jika aktif
         method_parts = ["BARCODE"]

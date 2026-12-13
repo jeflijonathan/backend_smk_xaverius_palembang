@@ -416,7 +416,7 @@ class ExtracurricularController(
         @cls.router.post(
             "/{id_extracurricular}/attendance/scan",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+            dependencies=[Depends(require_roles(ALL_EKSTRA_ROLES))],
         )
         def scan_attendance(
             id_extracurricular: str,

@@ -71,7 +71,7 @@ class ExtraAttendanceScanRequest(BaseModel):
     meeting_number: int = Field(default=1, ge=1)
     day: Optional[str] = None
     time_range: Optional[str] = None
-    barcode: str = Field(..., min_length=1)
+    barcode: Optional[str] = None
     face_image_base64: Optional[str] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None

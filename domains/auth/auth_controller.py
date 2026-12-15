@@ -8,6 +8,7 @@ from domains.auth.dto.auth_dto import (
     EmployeeLoginRequest,
     StudentLoginRequest,
     ParentLoginRequest,
+    PklLoginRequest,
     RefreshTokenRequest,
     SelectRoleRequest,
     AuthResponseData,
@@ -135,6 +136,49 @@ class AuthController(BaseController, prefix="/auth", tags=["Authentication"]):
                 )
             except ValueError as error:
                 cls.handle_error(detail=str(error), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/pkl/login", status_code=status.HTTP_200_OK)
+        def login_pkl(
+            data: PklLoginRequest,
+            response: Response,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                auth_data = cls._service.login_pkl(db, data.username, data.password)
+
+                response.set_cookie(
+                    key="access_token",
+                    value=auth_data.access_token,
+                    max_age=auth_data.expires_in,
+                    httponly=False,
+                    samesite="lax",
+                    path="/",
+                )
+                response.set_cookie(
+                    key="refresh_token",
+                    value=auth_data.refresh_token,
+                    max_age=7 * 24 * 3600,
+                    httponly=False,
+                    samesite="lax",
+                    path="/",
+                )
+                response.set_cookie(
+                    key="active_role",
+                    value="pembimbing_iduka",
+                    max_age=7 * 24 * 3600,
+                    httponly=False,
+                    samesite="lax",
+                    path="/",
+                )
+
+                return cls.handle_success(
+                    data=auth_data.model_dump(),
+                    message="Login pembimbing PKL / IDUKA berhasil",
+                )
+            except ValueError as error:
+                cls.handle_error(detail=str(error), status_code=status.HTTP_401_UNAUTHORIZED)
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

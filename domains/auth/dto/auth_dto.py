@@ -17,6 +17,11 @@ class ParentLoginRequest(BaseModel):
     password: str = Field(..., description="Kata sandi akun")
 
 
+class PklLoginRequest(BaseModel):
+    username: str = Field(..., description="Username atau email akun pembimbing IDUKA/PKL")
+    password: str = Field(..., description="Kata sandi akun")
+
+
 class RefreshTokenRequest(BaseModel):
     refresh_token: Optional[str] = Field(None, description="Refresh token string (opsional jika ada di cookie)")
 

@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Boolean, Column, ForeignKey, String, Text, text
+from sqlalchemy import Boolean, Column, Date, ForeignKey, String, Text, text
 from sqlalchemy.orm import relationship
 from config.database.db import Base, engine
 from common.consts.timestamps import Timestamps
@@ -31,8 +31,38 @@ class InternshipSupervisorModel(Base, Timestamps):
     guru_pembimbing = relationship("EmployeeModel", foreign_keys=[id_guru])
 
 
+class InternshipRegistrationModel(Base, Timestamps):
+    __tablename__ = "internship_registrations"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    id_student = Column(
+        String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    id_internship_supervisor = Column(
+        String(36),
+        ForeignKey("internship_supervisors.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    start_date = Column(Date, nullable=False)
+    end_date = Column(Date, nullable=False)
+    status = Column(String(30), default="Aktif", nullable=False)
+    notes = Column(Text, nullable=True)
+
+    student = relationship("StudentModel", foreign_keys=[id_student])
+    supervisor = relationship("InternshipSupervisorModel", foreign_keys=[id_internship_supervisor])
+    school_information = relationship("SchoolInformationModel", foreign_keys=[id_school_information])
+
+
 try:
     InternshipSupervisorModel.__table__.create(bind=engine, checkfirst=True)
+    InternshipRegistrationModel.__table__.create(bind=engine, checkfirst=True)
     with engine.connect() as conn:
         cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM internship_supervisors"))]
         if "id_guru" not in cols:

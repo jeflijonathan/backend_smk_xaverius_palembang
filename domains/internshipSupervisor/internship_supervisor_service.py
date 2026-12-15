@@ -1,12 +1,21 @@
-from typing import Any, Dict, Optional
-from sqlalchemy.orm import Session
+from typing import Any, Dict, List, Optional
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, joinedload
 from domains.auth.auth_service import hash_password
-from domains.internshipSupervisor.internship_supervisor_model import InternshipSupervisorModel
+from domains.internshipSupervisor.internship_supervisor_model import (
+    InternshipRegistrationModel,
+    InternshipSupervisorModel,
+)
 from domains.internshipSupervisor.internship_supervisor_repository import InternshipSupervisorRepository
 from domains.internshipSupervisor.dto.internship_supervisor_dto import (
+    CreateInternshipRegistrationDTO,
     CreateInternshipSupervisorDTO,
+    UpdateInternshipRegistrationDTO,
     UpdateInternshipSupervisorDTO,
 )
+from domains.student.student_model import StudentModel
+from domains.classes.class_model import ClassModel, class_student_association
+from domains.schoolInformation.school_information_model import SchoolInformationModel
 
 
 class InternshipSupervisorService:
@@ -169,4 +178,246 @@ class InternshipSupervisorService:
         if not record:
             raise ValueError("Data pembimbing kerja praktik tidak ditemukan.")
         db.delete(record)
+        db.commit()
+
+    # =========================================================================
+    # REGISTRASI PESERTA PKL (RELASI KE TABEL SISWA & IDUKA)
+    # =========================================================================
+
+    def serialize_registration(
+        self,
+        db: Session,
+        reg: InternshipRegistrationModel,
+    ) -> Dict[str, Any]:
+        student = reg.student
+        supervisor = reg.supervisor
+        school = reg.school_information
+
+        class_name = "-"
+        if student:
+            cls_obj = (
+                db.query(ClassModel)
+                .join(
+                    class_student_association,
+                    ClassModel.id_class == class_student_association.c.id_class,
+                )
+                .filter(
+                    class_student_association.c.id_student == student.id,
+                    ClassModel.id_school_information == reg.id_school_information,
+                    ClassModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if not cls_obj:
+                cls_obj = (
+                    db.query(ClassModel)
+                    .join(
+                        class_student_association,
+                        ClassModel.id_class == class_student_association.c.id_class,
+                    )
+                    .filter(
+                        class_student_association.c.id_student == student.id,
+                        ClassModel.deleted_at.is_(None),
+                    )
+                    .first()
+                )
+            if cls_obj and cls_obj.name:
+                class_name = cls_obj.name
+
+        guru_name = None
+        if supervisor and supervisor.guru_pembimbing:
+            guru_name = (
+                f"{supervisor.guru_pembimbing.first_name or ''} {supervisor.guru_pembimbing.last_name or ''}"
+                .strip()
+                or None
+            )
+
+        return {
+            "id": reg.id,
+            "id_student": reg.id_student,
+            "id_internship_supervisor": reg.id_internship_supervisor,
+            "id_school_information": reg.id_school_information,
+            "periode": school.periode if school else "-",
+            "start_date": reg.start_date.isoformat() if reg.start_date else "",
+            "end_date": reg.end_date.isoformat() if reg.end_date else "",
+            "status": reg.status,
+            "notes": reg.notes or "",
+            "student": {
+                "id": student.id,
+                "nis": student.nis,
+                "nisn": student.nisn,
+                "nik": student.nik,
+                "name": f"{student.first_name} {student.last_name or ''}".strip(),
+                "gender": student.gender,
+                "birth_place": student.birth_place,
+                "birth_date": student.birth_date.isoformat() if student.birth_date else None,
+                "blood_type": student.blood_type,
+                "phone_number": student.phone_number,
+                "address": student.address,
+                "class_name": class_name,
+            }
+            if student
+            else None,
+            "supervisor": {
+                "id": supervisor.id,
+                "nama_iduka": supervisor.nama_iduka,
+                "pembimbing_iduka": supervisor.pembimbing_iduka or supervisor.nama_pembimbing_1,
+                "bidang_usaha": supervisor.bidang_usaha,
+                "alamat": supervisor.alamat,
+                "nomor_telepon": supervisor.nomor_telepon,
+                "nama_pimpinan": supervisor.nama_pimpinan,
+                "guru_pembimbing_name": guru_name,
+            }
+            if supervisor
+            else None,
+            "created_at": str(reg.created_at) if reg.created_at else None,
+        }
+
+    def get_registrations(
+        self,
+        db: Session,
+        id_school_information: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        InternshipRegistrationModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        q = (
+            db.query(InternshipRegistrationModel)
+            .options(
+                joinedload(InternshipRegistrationModel.student),
+                joinedload(InternshipRegistrationModel.supervisor).joinedload(
+                    InternshipSupervisorModel.guru_pembimbing
+                ),
+                joinedload(InternshipRegistrationModel.school_information),
+            )
+            .filter(InternshipRegistrationModel.deleted_at.is_(None))
+        )
+        if id_school_information:
+            q = q.filter(
+                InternshipRegistrationModel.id_school_information == id_school_information
+            )
+        if search and search.strip():
+            kw = f"%{search.strip()}%"
+            q = q.join(InternshipRegistrationModel.student).join(
+                InternshipRegistrationModel.supervisor
+            ).filter(
+                or_(
+                    StudentModel.first_name.ilike(kw),
+                    StudentModel.last_name.ilike(kw),
+                    StudentModel.nis.ilike(kw),
+                    StudentModel.nisn.ilike(kw),
+                    InternshipSupervisorModel.nama_iduka.ilike(kw),
+                )
+            )
+        rows = q.order_by(InternshipRegistrationModel.created_at.desc()).all()
+        return [self.serialize_registration(db, r) for r in rows]
+
+    def create_registration(
+        self,
+        db: Session,
+        data: CreateInternshipRegistrationDTO,
+    ) -> Dict[str, Any]:
+        InternshipRegistrationModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        if data.end_date < data.start_date:
+            raise ValueError("Tanggal selesai PKL tidak boleh lebih awal dari tanggal mulai.")
+
+        student = (
+            db.query(StudentModel)
+            .filter(StudentModel.id == data.id_student, StudentModel.deleted_at.is_(None))
+            .first()
+        )
+        if not student:
+            raise ValueError("Data siswa tidak ditemukan.")
+
+        supervisor = (
+            db.query(InternshipSupervisorModel)
+            .filter(
+                InternshipSupervisorModel.id == data.id_internship_supervisor,
+                InternshipSupervisorModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not supervisor:
+            raise ValueError("Data IDUKA / Pembimbing PKL tidak ditemukan.")
+
+        school = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == data.id_school_information)
+            .first()
+        )
+        if not school:
+            raise ValueError("Periode sekolah tidak ditemukan.")
+
+        existing = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id_student == data.id_student,
+                InternshipRegistrationModel.id_school_information == data.id_school_information,
+                InternshipRegistrationModel.status == "Aktif",
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if existing:
+            raise ValueError("Siswa tersebut sudah terdaftar aktif mengikuti PKL pada periode ini.")
+
+        reg = InternshipRegistrationModel(
+            id_student=data.id_student,
+            id_internship_supervisor=data.id_internship_supervisor,
+            id_school_information=data.id_school_information,
+            start_date=data.start_date,
+            end_date=data.end_date,
+            status=(data.status or "Aktif").strip(),
+            notes=data.notes.strip() if data.notes and data.notes.strip() else None,
+        )
+        db.add(reg)
+        db.commit()
+        db.refresh(reg)
+        return self.serialize_registration(db, reg)
+
+    def update_registration(
+        self,
+        db: Session,
+        registration_id: str,
+        data: UpdateInternshipRegistrationDTO,
+    ) -> Dict[str, Any]:
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == registration_id,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+
+        if data.id_internship_supervisor is not None:
+            reg.id_internship_supervisor = data.id_internship_supervisor
+        if data.start_date is not None:
+            reg.start_date = data.start_date
+        if data.end_date is not None:
+            reg.end_date = data.end_date
+        if reg.end_date < reg.start_date:
+            raise ValueError("Tanggal selesai PKL tidak boleh lebih awal dari tanggal mulai.")
+        if data.status is not None:
+            reg.status = data.status.strip()
+        if data.notes is not None:
+            reg.notes = data.notes.strip() if data.notes.strip() else None
+
+        db.commit()
+        db.refresh(reg)
+        return self.serialize_registration(db, reg)
+
+    def delete_registration(self, db: Session, registration_id: str) -> None:
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == registration_id,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        db.delete(reg)
         db.commit()

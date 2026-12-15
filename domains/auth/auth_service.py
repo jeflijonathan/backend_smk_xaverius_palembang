@@ -2,12 +2,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 import jwt
 from passlib.context import CryptContext
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 from config.env.env import env
 from domains.users.user_model import UserModel
 from domains.employee.employee_model import EmployeeModel, EmployeeDetailModel
 from domains.student.student_model import StudentModel
 from domains.parent.parent_model import UserParentModel, ParentModel
+from domains.internshipSupervisor.internship_supervisor_model import InternshipSupervisorModel
 from domains.auth.refresh_token_model import RefreshTokenModel
 from domains.auth.dto.auth_dto import (
     AuthResponseData,
@@ -63,6 +65,35 @@ def create_access_token(
     return token, expires_in
 
 
+def create_pkl_access_token(
+    supervisor: InternshipSupervisorModel,
+) -> tuple[str, int]:
+    expire_delta = timedelta(minutes=env.accessTokenExpireMinutes)
+    now = datetime.now(timezone.utc)
+    expire = now + expire_delta
+    display_name = (
+        supervisor.pembimbing_iduka
+        or supervisor.nama_pembimbing_1
+        or supervisor.nama_iduka
+    )
+    payload = {
+        "sub": supervisor.id,
+        "supervisor_id": supervisor.id,
+        "username": supervisor.username,
+        "full_name": display_name,
+        "user_type": "pkl",
+        "identifier": supervisor.nama_iduka,
+        "roles": ["pembimbing_iduka"],
+        "active_role": "pembimbing_iduka",
+        "type": "access",
+        "iat": now,
+        "exp": expire,
+    }
+    token = jwt.encode(payload, env.jwtSecret, algorithm=env.jwtAlgorithm)
+    expires_in = int(expire_delta.total_seconds())
+    return token, expires_in
+
+
 def create_parent_access_token(
     parent_user: UserParentModel,
     parent: ParentModel,
@@ -79,6 +110,35 @@ def create_parent_access_token(
         "identifier": parent_user.username,
         "roles": ["orang_tua"],
         "active_role": "orang_tua",
+        "type": "access",
+        "iat": now,
+        "exp": expire,
+    }
+    token = jwt.encode(payload, env.jwtSecret, algorithm=env.jwtAlgorithm)
+    expires_in = int(expire_delta.total_seconds())
+    return token, expires_in
+
+
+def create_pkl_access_token(
+    supervisor: InternshipSupervisorModel,
+) -> tuple[str, int]:
+    expire_delta = timedelta(minutes=env.accessTokenExpireMinutes)
+    now = datetime.now(timezone.utc)
+    expire = now + expire_delta
+    display_name = (
+        supervisor.pembimbing_iduka
+        or supervisor.nama_pembimbing_1
+        or supervisor.nama_iduka
+    )
+    payload = {
+        "sub": supervisor.id,
+        "supervisor_id": supervisor.id,
+        "username": supervisor.username,
+        "full_name": display_name,
+        "user_type": "pkl",
+        "identifier": supervisor.nama_iduka,
+        "roles": ["pembimbing_iduka"],
+        "active_role": "pembimbing_iduka",
         "type": "access",
         "iat": now,
         "exp": expire,
@@ -255,6 +315,54 @@ class AuthService:
             ),
         )
 
+    def login_pkl(self, db: Session, username: str, password: str) -> AuthResponseData:
+        self.revoke_expired_tokens(db)
+        u_clean = username.strip()
+        supervisor = (
+            db.query(InternshipSupervisorModel)
+            .filter(
+                InternshipSupervisorModel.deleted_at.is_(None),
+                or_(
+                    InternshipSupervisorModel.username == u_clean,
+                    InternshipSupervisorModel.email == u_clean,
+                ),
+            )
+            .first()
+        )
+        if not supervisor:
+            raise ValueError("Username/email atau kata sandi salah")
+
+        if not supervisor.status:
+            raise ValueError("Akun pembimbing PKL / IDUKA sedang nonaktif")
+
+        if not verify_password(password, supervisor.password):
+            raise ValueError("Username/email atau kata sandi salah")
+
+        display_name = (
+            supervisor.pembimbing_iduka
+            or supervisor.nama_pembimbing_1
+            or supervisor.nama_iduka
+        )
+        access_token, expires_in = create_pkl_access_token(supervisor)
+        refresh_token_str, _ = create_refresh_token(supervisor.id)
+
+        return AuthResponseData(
+            access_token=access_token,
+            refresh_token=refresh_token_str,
+            token_type="Bearer",
+            expires_in=expires_in,
+            user=AuthUserDTO(
+                id=supervisor.id,
+                full_name=display_name,
+                username=supervisor.username,
+                user_type="pkl",
+                identifier=supervisor.nama_iduka,
+                roles=[RoleDTO(id="pembimbing_iduka", name="pembimbing_iduka")],
+                profile_url=None,
+                active_role="pembimbing_iduka",
+            ),
+        )
+
     def refresh_access_token(self, db: Session, token: str) -> AuthResponseData:
         if not token:
             raise ValueError("Refresh token tidak disediakan")
@@ -362,6 +470,30 @@ class AuthService:
         )
 
         if not user:
+            supervisor = (
+                db.query(InternshipSupervisorModel)
+                .filter(
+                    InternshipSupervisorModel.id == user_id,
+                    InternshipSupervisorModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if supervisor:
+                display_name = (
+                    supervisor.pembimbing_iduka
+                    or supervisor.nama_pembimbing_1
+                    or supervisor.nama_iduka
+                )
+                return AuthUserDTO(
+                    id=supervisor.id,
+                    full_name=display_name,
+                    username=supervisor.username,
+                    user_type="pkl",
+                    identifier=supervisor.nama_iduka,
+                    roles=[RoleDTO(id="pembimbing_iduka", name="pembimbing_iduka")],
+                    profile_url=None,
+                    active_role="pembimbing_iduka",
+                )
             raise ValueError("Pengguna tidak ditemukan")
 
         user_type = "employee" if user.employee_profile else ("student" if user.student_profile else "user")
@@ -400,6 +532,30 @@ class AuthService:
         )
 
         if not user:
+            supervisor = (
+                db.query(InternshipSupervisorModel)
+                .filter(
+                    InternshipSupervisorModel.id == user_id,
+                    InternshipSupervisorModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if supervisor:
+                display_name = (
+                    supervisor.pembimbing_iduka
+                    or supervisor.nama_pembimbing_1
+                    or supervisor.nama_iduka
+                )
+                return AuthUserDTO(
+                    id=supervisor.id,
+                    full_name=display_name,
+                    username=supervisor.username,
+                    user_type="pkl",
+                    identifier=supervisor.nama_iduka,
+                    roles=[RoleDTO(id="pembimbing_iduka", name="pembimbing_iduka")],
+                    profile_url=None,
+                    active_role="pembimbing_iduka",
+                )
             raise ValueError("Pengguna tidak ditemukan")
 
         user_type = "employee" if user.employee_profile else ("student" if user.student_profile else "user")
@@ -492,6 +648,30 @@ class AuthService:
         )
 
         if not user:
+            supervisor = (
+                db.query(InternshipSupervisorModel)
+                .filter(
+                    InternshipSupervisorModel.id == user_id,
+                    InternshipSupervisorModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if supervisor:
+                display_name = (
+                    supervisor.pembimbing_iduka
+                    or supervisor.nama_pembimbing_1
+                    or supervisor.nama_iduka
+                )
+                return AuthUserDTO(
+                    id=supervisor.id,
+                    full_name=display_name,
+                    username=supervisor.username,
+                    user_type="pkl",
+                    identifier=supervisor.nama_iduka,
+                    roles=[RoleDTO(id="pembimbing_iduka", name="pembimbing_iduka")],
+                    profile_url=None,
+                    active_role="pembimbing_iduka",
+                )
             raise ValueError("Pengguna tidak ditemukan")
 
         # 1. Update Password jika diisi

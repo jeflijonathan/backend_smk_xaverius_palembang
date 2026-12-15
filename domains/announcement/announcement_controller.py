@@ -1,13 +1,21 @@
+from typing import List
 from fastapi import Depends, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
+from domains.auth.auth_middleware import get_current_user_payload
+from domains.announcement.announcement_model import UserNotificationReadModel
 from domains.announcement.announcement_service import AnnouncementService
 from domains.announcement.dto.announcement_dto import (
     AnnouncementCreateDTO,
     AnnouncementUpdateDTO,
 )
+
+
+class MarkNotificationsReadDTO(BaseModel):
+    notification_keys: List[str]
 
 
 def _friendly_db_error(error: IntegrityError) -> str:
@@ -47,6 +55,65 @@ class AnnouncementController(
                 import traceback
                 traceback.print_exc()
                 cls.handle_error(detail=f"Error asli: {str(error)}")
+
+        @cls.router.get("/notifications/read", status_code=status.HTTP_200_OK)
+        def get_read_notifications(
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                UserNotificationReadModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+                user_id = user_payload.get("sub")
+                rows = (
+                    db.query(UserNotificationReadModel.notification_key)
+                    .filter(UserNotificationReadModel.user_id == user_id)
+                    .all()
+                )
+                return cls.handle_success(
+                    data={"read_keys": [r[0] for r in rows]},
+                    message="Read notification keys retrieved successfully",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/notifications/read", status_code=status.HTTP_200_OK)
+        def mark_notifications_read(
+            payload: MarkNotificationsReadDTO,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                UserNotificationReadModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+                user_id = user_payload.get("sub")
+                keys = [str(k).strip() for k in (payload.notification_keys or []) if str(k).strip()]
+                if keys:
+                    existing = {
+                        r[0]
+                        for r in db.query(UserNotificationReadModel.notification_key)
+                        .filter(
+                            UserNotificationReadModel.user_id == user_id,
+                            UserNotificationReadModel.notification_key.in_(keys),
+                        )
+                        .all()
+                    }
+                    for key in keys:
+                        if key not in existing:
+                            db.add(UserNotificationReadModel(user_id=user_id, notification_key=key))
+                            existing.add(key)
+                    db.commit()
+
+                all_rows = (
+                    db.query(UserNotificationReadModel.notification_key)
+                    .filter(UserNotificationReadModel.user_id == user_id)
+                    .all()
+                )
+                return cls.handle_success(
+                    data={"read_keys": [r[0] for r in all_rows]},
+                    message="Notifications marked as read",
+                )
+            except Exception as error:
+                db.rollback()
+                cls.handle_error(detail=str(error))
 
         @cls.router.get("/{id_announcement}", status_code=status.HTTP_200_OK)
         def get_by_id(id_announcement: str, db: Session = Depends(get_db)):

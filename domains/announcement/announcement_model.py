@@ -1,8 +1,8 @@
 import uuid
 from typing import Optional
-from sqlalchemy import Column, String, ForeignKey, Text, Integer
+from sqlalchemy import Column, String, ForeignKey, Text, Integer, UniqueConstraint
 from sqlalchemy.orm import relationship
-from config.database.db import Base
+from config.database.db import Base, engine
 from common.consts.timestamps import Timestamps
 
 
@@ -62,3 +62,25 @@ class AnnouncementModel(Base, Timestamps):
     status = Column(Integer, default=0, nullable=False)  # 0=Draft, 1=Published, 2=Archived
 
     user_logs = relationship("AnnouncementUserLogModel", back_populates="announcement", cascade="all, delete-orphan")
+
+
+class UserNotificationReadModel(Base, Timestamps):
+    __tablename__ = "user_notification_reads"
+    __table_args__ = (
+        UniqueConstraint("user_id", "notification_key", name="uq_user_notif_read"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    notification_key = Column(String(120), nullable=False, index=True)
+
+
+try:
+    UserNotificationReadModel.__table__.create(bind=engine, checkfirst=True)
+except Exception:
+    pass

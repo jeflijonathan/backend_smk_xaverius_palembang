@@ -240,6 +240,7 @@ class InternshipSupervisorService:
             "periode": school.periode if school else "-",
             "start_date": reg.start_date.isoformat() if reg.start_date else "",
             "end_date": reg.end_date.isoformat() if reg.end_date else "",
+            "pembimbing_iduka": reg.pembimbing_iduka or (supervisor.pembimbing_iduka or supervisor.nama_pembimbing_1 if supervisor else None),
             "status": reg.status,
             "notes": reg.notes or "",
             "student": {
@@ -366,6 +367,7 @@ class InternshipSupervisorService:
             id_school_information=data.id_school_information,
             start_date=data.start_date,
             end_date=data.end_date,
+            pembimbing_iduka=data.pembimbing_iduka.strip() if data.pembimbing_iduka and data.pembimbing_iduka.strip() else None,
             status=(data.status or "Aktif").strip(),
             notes=data.notes.strip() if data.notes and data.notes.strip() else None,
         )
@@ -399,6 +401,8 @@ class InternshipSupervisorService:
             reg.end_date = data.end_date
         if reg.end_date < reg.start_date:
             raise ValueError("Tanggal selesai PKL tidak boleh lebih awal dari tanggal mulai.")
+        if data.pembimbing_iduka is not None:
+            reg.pembimbing_iduka = data.pembimbing_iduka.strip() if data.pembimbing_iduka.strip() else None
         if data.status is not None:
             reg.status = data.status.strip()
         if data.notes is not None:

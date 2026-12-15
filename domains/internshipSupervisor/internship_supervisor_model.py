@@ -52,6 +52,7 @@ class InternshipRegistrationModel(Base, Timestamps):
     )
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
+    pembimbing_iduka = Column(String(255), nullable=True)
     status = Column(String(30), default="Aktif", nullable=False)
     notes = Column(Text, nullable=True)
 
@@ -70,6 +71,9 @@ try:
         if "pembimbing_iduka" not in cols:
             conn.execute(text("ALTER TABLE internship_supervisors ADD COLUMN pembimbing_iduka VARCHAR(255) NULL"))
         conn.execute(text("ALTER TABLE internship_supervisors MODIFY COLUMN nama_pembimbing_1 VARCHAR(255) NULL"))
+        reg_cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM internship_registrations"))]
+        if "pembimbing_iduka" not in reg_cols:
+            conn.execute(text("ALTER TABLE internship_registrations ADD COLUMN pembimbing_iduka VARCHAR(255) NULL"))
         conn.commit()
 except Exception:
     pass

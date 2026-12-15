@@ -386,7 +386,9 @@ class DailyAttendanceService:
             alpa_count = 0
             absent_students: List[Dict[str, Any]] = []
 
+            recorded_student_ids = set()
             for r in day_records:
+                recorded_student_ids.add(r.id_student)
                 st_code = (r.status or "HADIR").upper()
                 if st_code == "HADIR":
                     hadir_count += 1
@@ -414,6 +416,17 @@ class DailyAttendanceService:
                         "status": "ALPA",
                         "notes": r.notes or "",
                     })
+
+            if day_records and effective_class_id:
+                for st in class_students:
+                    if st.id not in recorded_student_ids:
+                        alpa_count += 1
+                        absent_students.append({
+                            "id_student": st.id,
+                            "name": student_name_map.get(st.id, "-"),
+                            "status": "ALPA",
+                            "notes": "Belum tercatat / siswa baru",
+                        })
 
             absent_students.sort(key=lambda x: x["name"])
             last_actor = day_records[0].updated_by_name or day_records[0].recorded_by_name if day_records else None

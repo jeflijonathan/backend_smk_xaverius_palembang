@@ -792,7 +792,8 @@ class DailyAttendanceService:
 
             tot_absent = tot_s + tot_i + tot_a
             tot_recorded = tot_h + tot_absent
-            pct = round((tot_h / tot_recorded) * 100, 1) if tot_recorded > 0 else None
+            tot_poin = tot_h * 1.0 + tot_s * 1.0 + tot_i * 0.5
+            pct = round((tot_poin / tot_recorded) * 100, 1) if tot_recorded > 0 else None
 
             gender_raw = (st.gender or "").strip().upper()
             gender_short = "L" if gender_raw.startswith("L") or gender_raw == "MALE" else (

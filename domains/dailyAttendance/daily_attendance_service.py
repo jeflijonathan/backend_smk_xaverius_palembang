@@ -751,11 +751,13 @@ class DailyAttendanceService:
         allowed_dates = {d.isoformat() for d in filtered_dates}
         # (id_student, date_iso) -> {status, notes}
         student_day_map: Dict[tuple, Dict[str, Any]] = {}
+        recorded_dates = set()
         for r in records:
             d_iso = r.date.isoformat()
             if d_iso not in allowed_dates:
                 continue
             code = (r.status or "HADIR").upper()
+            recorded_dates.add(d_iso)
             student_day_map[(r.id_student, d_iso)] = {
                 "status": code,
                 "notes": r.notes or "",
@@ -773,7 +775,10 @@ class DailyAttendanceService:
                 d_iso = m_meta["date"]
                 entry = student_day_map.get((st.id, d_iso))
                 if not entry:
-                    continue
+                    if d_iso in recorded_dates:
+                        entry = {"status": "ALPA", "notes": "Belum tercatat / siswa baru"}
+                    else:
+                        continue
                 code = entry["status"]
                 days_map[d_iso] = entry
                 if code == "HADIR":

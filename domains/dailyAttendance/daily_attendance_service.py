@@ -1936,3 +1936,221 @@ class DailyAttendanceService:
         buf = BytesIO()
         wb.save(buf)
         return buf.getvalue()
+
+    def public_check_attendance(
+        self,
+        db: Session,
+        query: str,
+    ) -> Dict[str, Any]:
+        """Pencarian publik rekap kehadiran siswa berdasarkan NIK atau NISN (untuk Landing Page)."""
+        self._ensure_table(db)
+        q_clean = (query or "").strip()
+        if not q_clean:
+            raise ValueError("NIK atau NISN wajib diisi.")
+
+        student = (
+            db.query(StudentModel)
+            .filter(
+                StudentModel.deleted_at.is_(None),
+                or_(
+                    StudentModel.nisn == q_clean,
+                    StudentModel.nik == q_clean,
+                ),
+            )
+            .first()
+        )
+        if not student:
+            raise ValueError(
+                f"Siswa dengan NIK/NISN '{q_clean}' tidak ditemukan dalam sistem."
+            )
+
+        active_school = (
+            db.query(SchoolInformationModel)
+            .filter(
+                SchoolInformationModel.deleted_at.is_(None),
+                SchoolInformationModel.status.is_(True),
+            )
+            .order_by(SchoolInformationModel.created_at.desc())
+            .first()
+        )
+        if not active_school:
+            active_school = (
+                db.query(SchoolInformationModel)
+                .filter(SchoolInformationModel.deleted_at.is_(None))
+                .order_by(SchoolInformationModel.created_at.desc())
+                .first()
+            )
+
+        periode_label = active_school.periode if active_school and active_school.periode else "-"
+        school_name = active_school.name_school if active_school and active_school.name_school else "SMK Xaverius Palembang"
+
+        student_classes = (
+            db.query(ClassModel)
+            .join(
+                class_student_association,
+                ClassModel.id_class == class_student_association.c.id_class,
+            )
+            .filter(
+                class_student_association.c.id_student == student.id,
+                ClassModel.deleted_at.is_(None),
+            )
+            .order_by(ClassModel.created_at.desc())
+            .all()
+        )
+
+        class_name = "-"
+        if active_school and student_classes:
+            matched = next(
+                (c for c in student_classes if c.id_school_information == active_school.id_school_information),
+                None,
+            )
+            class_name = matched.name if matched and matched.name else (student_classes[0].name or "-")
+        elif student_classes:
+            class_name = student_classes[0].name or "-"
+
+        base_query = db.query(DailyStudentAttendanceModel).filter(
+            DailyStudentAttendanceModel.id_student == student.id,
+            DailyStudentAttendanceModel.deleted_at.is_(None),
+        )
+        records = []
+        if active_school:
+            records = (
+                base_query.filter(
+                    DailyStudentAttendanceModel.id_school_information == active_school.id_school_information
+                )
+                .order_by(DailyStudentAttendanceModel.date.desc())
+                .all()
+            )
+        if not records:
+            records = base_query.order_by(DailyStudentAttendanceModel.date.desc()).all()
+
+        hadir = izin = sakit = alpa = 0
+        for r in records:
+            code = (r.status or "HADIR").upper()
+            if code == "HADIR":
+                hadir += 1
+            elif code == "IZIN":
+                izin += 1
+            elif code == "SAKIT":
+                sakit += 1
+            elif code == "ALPA":
+                alpa += 1
+
+        total_absent = izin + sakit + alpa
+        total_recorded = hadir + total_absent
+        attendance_pct = round((hadir / total_recorded) * 100, 1) if total_recorded > 0 else None
+
+        if total_recorded == 0 or attendance_pct is None:
+            evaluation = {
+                "status_category": "NO_DATA",
+                "status_label": "Belum Ada Catatan Presensi",
+                "threshold_pct": 95,
+                "is_below_threshold": False,
+                "recommendation_title": "Belum Ada Data Kehadiran Harian",
+                "recommendation_message": (
+                    "Belum terdapat catatan presensi harian untuk siswa ini pada periode aktif. "
+                    "Orang tua dapat memantau jadwal dan pengumuman melalui Portal Orang Tua."
+                ),
+                "action_items": [
+                    "Pastikan siswa aktif mengikuti jadwal kelas pada periode berjalan.",
+                    "Masuk ke Portal Orang Tua untuk memantau perkembangan presensi harian.",
+                ],
+            }
+        elif attendance_pct < 75:
+            evaluation = {
+                "status_category": "CRITICAL",
+                "status_label": "Perhatian Khusus (< 75%)",
+                "threshold_pct": 95,
+                "is_below_threshold": True,
+                "recommendation_title": "Keputusan Orang Tua Diperlukan — Kehadiran Kritis",
+                "recommendation_message": (
+                    f"Tingkat kehadiran siswa saat ini {attendance_pct}%, jauh di bawah standar minimal sekolah (95%). "
+                    "Kondisi ini memerlukan tindak lanjut segera dari orang tua/wali agar tidak menghambat evaluasi belajar."
+                ),
+                "action_items": [
+                    "Segera hubungi Wali Kelas atau Bagian Kesiswaan untuk konsultasi dan konfirmasi kehadiran siswa.",
+                    "Kirimkan surat keterangan resmi (sakit/izin) melalui Portal Orang Tua apabila ada ketidakhadiran yang sah.",
+                    "Lakukan pendampingan dan pengawasan kedisiplinan harian bersama pihak sekolah.",
+                ],
+            }
+        elif attendance_pct < 95:
+            actions = [
+                f"Evaluasi penyebab ketidakhadiran siswa (Sakit: {sakit}, Izin: {izin}, Alpa: {alpa}).",
+            ]
+            if alpa > 0:
+                actions.append(
+                    f"Terdapat {alpa} hari Tanpa Keterangan (Alpa). Segera konfirmasi ke Wali Kelas atau ajukan surat izin di Portal Orang Tua."
+                )
+            else:
+                actions.append(
+                    "Koordinasikan dengan Wali Kelas untuk menjaga siswa mengejar materi yang tertinggal."
+                )
+            actions.append(
+                "Masuk ke Portal Orang Tua untuk melihat riwayat harian dan mengirimkan surat izin digital."
+            )
+            evaluation = {
+                "status_category": "WARNING",
+                "status_label": "Di Bawah Target (< 95%)",
+                "threshold_pct": 95,
+                "is_below_threshold": True,
+                "recommendation_title": "Perhatian Orang Tua — Kehadiran Di Bawah 95%",
+                "recommendation_message": (
+                    f"Persentase kehadiran siswa saat ini {attendance_pct}% (di bawah target minimal kedisiplinan sekolah 95%). "
+                    "Orang tua diharapkan segera mengambil langkah tindak lanjut agar kehadiran siswa kembali optimal."
+                ),
+                "action_items": actions,
+            }
+        else:
+            evaluation = {
+                "status_category": "GOOD",
+                "status_label": "Sangat Baik (≥ 95%)",
+                "threshold_pct": 95,
+                "is_below_threshold": False,
+                "recommendation_title": "Kehadiran Memenuhi Standar Sekolah",
+                "recommendation_message": (
+                    f"Persentase kehadiran siswa ({attendance_pct}%) telah memenuhi standar kedisiplinan minimal sekolah (95%). "
+                    "Pertahankan konsistensi kehadiran siswa."
+                ),
+                "action_items": [
+                    "Tetap pantau riwayat presensi harian siswa secara berkala melalui Portal Orang Tua.",
+                ],
+            }
+
+        nik_val = (student.nik or "").strip()
+        nik_masked = (
+            f"{nik_val[:4]}{'*' * max(len(nik_val) - 8, 4)}{nik_val[-4:]}"
+            if len(nik_val) >= 8
+            else (nik_val or None)
+        )
+
+        recent_records = [
+            {
+                "date": r.date.isoformat() if r.date else "-",
+                "day": r.day or "-",
+                "status": (r.status or "HADIR").upper(),
+                "notes": r.notes or "",
+            }
+            for r in records[:5]
+        ]
+
+        return {
+            "student": {
+                "name": f"{student.first_name} {student.last_name or ''}".strip(),
+                "nisn": student.nisn or "-",
+                "nik_masked": nik_masked,
+                "class_name": class_name,
+                "school_name": school_name,
+                "periode": periode_label,
+            },
+            "summary": {
+                "hadir": hadir,
+                "izin": izin,
+                "sakit": sakit,
+                "alpa": alpa,
+                "total_absent": total_absent,
+                "total_recorded": total_recorded,
+                "attendance_pct": attendance_pct,
+            },
+            "evaluation": evaluation,
+            "recent_records": recent_records,
+        }

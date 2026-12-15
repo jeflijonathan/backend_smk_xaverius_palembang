@@ -828,6 +828,23 @@ class AttendanceService:
                 key = (r_date.strftime("%Y-%m-%d"), str(r_jp or ""), str(r_sub or ""))
                 recorded_map[key] = int(r_cnt or 0)
 
+        # Ambil status buka/tutup per sesi pertemuan
+        self._ensure_session_table(db)
+        session_rows = (
+            db.query(AttendanceSessionModel)
+            .filter(
+                AttendanceSessionModel.id_school_information == id_school_information,
+                AttendanceSessionModel.id_class == effective_class_id,
+            )
+            .all()
+        )
+        session_status_map: Dict[Tuple[str, str, str], str] = {}
+        for sr in session_rows:
+            if not sr.date:
+                continue
+            s_key = (sr.date.strftime("%Y-%m-%d"), str(sr.jp or ""), str(sr.subject_name or ""))
+            session_status_map[s_key] = sr.status or "BELUM_DIBUKA"
+
         meetings: List[Dict[str, Any]] = []
         subject_counters: Dict[str, int] = {}
 
@@ -841,7 +858,9 @@ class AttendanceService:
             for s in day_slots:
                 sub = str(s.get("subject_name") or "Mata Pelajaran")
                 subject_counters[sub] = subject_counters.get(sub, 0) + 1
-                rec_cnt = recorded_map.get((d_str, str(s.get("jp", "")), sub), 0)
+                m_key = (d_str, str(s.get("jp", "")), sub)
+                rec_cnt = recorded_map.get(m_key, 0)
+                ses_status = session_status_map.get(m_key, "BELUM_DIBUKA")
 
                 meetings.append({
                     "pertemuan_ke": subject_counters[sub],
@@ -858,6 +877,7 @@ class AttendanceService:
                     "subject_name": sub,
                     "is_recorded": rec_cnt > 0,
                     "recorded_count": rec_cnt,
+                    "session_status": ses_status,
                 })
 
         return {

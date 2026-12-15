@@ -1,5 +1,6 @@
 from typing import Optional
 from fastapi import Depends, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController
@@ -75,6 +76,25 @@ class ExtracurricularController(
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/my-attendance",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["siswa", "student"]))],
+        )
+        def get_my_attendance(
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_my_attendance(db, payload)
+                return cls.handle_success(
+                    data=data, message="Daftar kehadiran ekstrakurikuler berhasil dimuat"
+                )
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
             except Exception as err:
                 cls.handle_error(detail=str(err))
 
@@ -428,6 +448,30 @@ class ExtracurricularController(
             try:
                 res = _service.update_attendance_session_status(db, id_extracurricular, data, payload)
                 return cls.handle_success(data=res, message="Status buka/tutup form kehadiran berhasil diperbarui")
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/{id_extracurricular}/attendance/export-buku-kemajuan",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def export_buku_kemajuan(
+            id_extracurricular: str,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf, filename = _service.export_buku_kemajuan_excel(db, id_extracurricular, payload)
+                return StreamingResponse(
+                    buf,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
             except PermissionError as pe:
                 cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
             except ValueError as ve:

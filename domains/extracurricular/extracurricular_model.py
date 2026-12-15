@@ -254,13 +254,17 @@ class ExtracurricularAttendanceSessionModel(Base, Timestamps):
     )
     meeting_date = Column(Date, nullable=False, index=True)
     meeting_number = Column(Integer, nullable=False, default=1)
-    is_open = Column(Boolean, nullable=False, default=True)
+    is_open = Column(Boolean, nullable=False, default=False)
     close_at = Column(DateTime, nullable=True)
+    agenda = Column(Text, nullable=True)
     updated_by = Column(String(100), nullable=True)
 
 
 try:
     ExtracurricularAttendanceModel.__table__.create(bind=engine, checkfirst=True)
     ExtracurricularAttendanceSessionModel.__table__.create(bind=engine, checkfirst=True)
+    from sqlalchemy import text as _sa_text
+    with engine.begin() as _conn:
+        _conn.execute(_sa_text("ALTER TABLE extracurricular_attendance_sessions ADD COLUMN agenda TEXT NULL"))
 except Exception:
     pass

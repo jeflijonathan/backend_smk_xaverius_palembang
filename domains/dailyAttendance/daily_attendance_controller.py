@@ -100,6 +100,25 @@ class DailyAttendanceController(
     @classmethod
     def register_routes(cls):
         @cls.router.get(
+            "/public-check",
+            status_code=status.HTTP_200_OK,
+        )
+        def public_check_attendance(
+            query: str = Query(..., min_length=1, description="NIK atau NISN siswa"),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.public_check_attendance(db, query=query)
+                return cls.handle_success(
+                    data=data,
+                    message="Rekap kehadiran siswa berhasil ditemukan.",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
             "/meetings",
             status_code=status.HTTP_200_OK,
             dependencies=[Depends(require_roles(BUKU_INDUK_VIEW_ROLES))],

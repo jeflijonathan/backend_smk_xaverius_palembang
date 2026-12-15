@@ -188,6 +188,10 @@ class Router:
         self.app.include_router(RaporController.get_router(), prefix="/api")
         from domains.parent.parent_controller import ParentController
         self.app.include_router(ParentController.get_router(), prefix="/api")
+        from domains.internshipSupervisor.internship_supervisor_controller import (
+            InternshipSupervisorController,
+        )
+        self.app.include_router(InternshipSupervisorController.get_router(), prefix="/api")
 
         from fastapi.staticfiles import StaticFiles
         import os

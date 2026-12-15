@@ -63,6 +63,7 @@ class ExtraAttendanceBatchRequest(BaseModel):
     meeting_number: int = Field(default=1, ge=1)
     day: Optional[str] = None
     time_range: Optional[str] = None
+    agenda: Optional[str] = None
     attendances: List[ExtraAttendanceItemInput]
 
 

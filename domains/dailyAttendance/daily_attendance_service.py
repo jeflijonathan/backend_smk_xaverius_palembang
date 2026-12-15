@@ -507,7 +507,7 @@ class DailyAttendanceService:
                 status_val = (lt.attendance_status or "IZIN").upper()
                 notes_val = f"[{lt.name}] {self._strip_html(lv.reason)}"
             else:
-                status_val = "HADIR"
+                status_val = "ALPA"
                 notes_val = ""
             if status_val in recap:
                 recap[status_val] += 1

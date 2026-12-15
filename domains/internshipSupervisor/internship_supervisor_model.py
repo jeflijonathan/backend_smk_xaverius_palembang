@@ -53,12 +53,14 @@ class InternshipRegistrationModel(Base, Timestamps):
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
     pembimbing_iduka = Column(String(255), nullable=True)
+    id_guru = Column(String(36), ForeignKey("employees.id", ondelete="SET NULL"), nullable=True, index=True)
     status = Column(String(30), default="Aktif", nullable=False)
     notes = Column(Text, nullable=True)
 
     student = relationship("StudentModel", foreign_keys=[id_student])
     supervisor = relationship("InternshipSupervisorModel", foreign_keys=[id_internship_supervisor])
     school_information = relationship("SchoolInformationModel", foreign_keys=[id_school_information])
+    guru_pembimbing = relationship("EmployeeModel", foreign_keys=[id_guru])
 
 
 try:
@@ -74,6 +76,8 @@ try:
         reg_cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM internship_registrations"))]
         if "pembimbing_iduka" not in reg_cols:
             conn.execute(text("ALTER TABLE internship_registrations ADD COLUMN pembimbing_iduka VARCHAR(255) NULL"))
+        if "id_guru" not in reg_cols:
+            conn.execute(text("ALTER TABLE internship_registrations ADD COLUMN id_guru VARCHAR(36) NULL"))
         conn.commit()
 except Exception:
     pass

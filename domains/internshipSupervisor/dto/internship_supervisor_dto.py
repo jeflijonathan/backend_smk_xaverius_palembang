@@ -44,6 +44,7 @@ class CreateInternshipRegistrationDTO(BaseModel):
     start_date: date
     end_date: date
     pembimbing_iduka: Optional[str] = Field(None, max_length=255)
+    id_guru: Optional[str] = Field(None, max_length=36)
     status: str = Field("Aktif", max_length=30)
     notes: Optional[str] = None
 
@@ -53,5 +54,6 @@ class UpdateInternshipRegistrationDTO(BaseModel):
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     pembimbing_iduka: Optional[str] = Field(None, max_length=255)
+    id_guru: Optional[str] = Field(None, max_length=36)
     status: Optional[str] = Field(None, max_length=30)
     notes: Optional[str] = None

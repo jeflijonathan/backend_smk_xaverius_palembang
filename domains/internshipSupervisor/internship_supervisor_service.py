@@ -224,10 +224,11 @@ class InternshipSupervisorService:
             if cls_obj and cls_obj.name:
                 class_name = cls_obj.name
 
+        guru_obj = reg.guru_pembimbing or (supervisor.guru_pembimbing if supervisor else None)
         guru_name = None
-        if supervisor and supervisor.guru_pembimbing:
+        if guru_obj:
             guru_name = (
-                f"{supervisor.guru_pembimbing.first_name or ''} {supervisor.guru_pembimbing.last_name or ''}"
+                f"{guru_obj.first_name or ''} {guru_obj.last_name or ''}"
                 .strip()
                 or None
             )
@@ -241,6 +242,8 @@ class InternshipSupervisorService:
             "start_date": reg.start_date.isoformat() if reg.start_date else "",
             "end_date": reg.end_date.isoformat() if reg.end_date else "",
             "pembimbing_iduka": reg.pembimbing_iduka or (supervisor.pembimbing_iduka or supervisor.nama_pembimbing_1 if supervisor else None),
+            "id_guru": reg.id_guru or (supervisor.id_guru if supervisor else None),
+            "guru_pembimbing_name": guru_name,
             "status": reg.status,
             "notes": reg.notes or "",
             "student": {
@@ -289,6 +292,7 @@ class InternshipSupervisorService:
                     InternshipSupervisorModel.guru_pembimbing
                 ),
                 joinedload(InternshipRegistrationModel.school_information),
+                joinedload(InternshipRegistrationModel.guru_pembimbing),
             )
             .filter(InternshipRegistrationModel.deleted_at.is_(None))
         )
@@ -368,6 +372,7 @@ class InternshipSupervisorService:
             start_date=data.start_date,
             end_date=data.end_date,
             pembimbing_iduka=data.pembimbing_iduka.strip() if data.pembimbing_iduka and data.pembimbing_iduka.strip() else None,
+            id_guru=data.id_guru.strip() if data.id_guru and data.id_guru.strip() else None,
             status=(data.status or "Aktif").strip(),
             notes=data.notes.strip() if data.notes and data.notes.strip() else None,
         )
@@ -403,6 +408,8 @@ class InternshipSupervisorService:
             raise ValueError("Tanggal selesai PKL tidak boleh lebih awal dari tanggal mulai.")
         if data.pembimbing_iduka is not None:
             reg.pembimbing_iduka = data.pembimbing_iduka.strip() if data.pembimbing_iduka.strip() else None
+        if data.id_guru is not None:
+            reg.id_guru = data.id_guru.strip() if data.id_guru.strip() else None
         if data.status is not None:
             reg.status = data.status.strip()
         if data.notes is not None:

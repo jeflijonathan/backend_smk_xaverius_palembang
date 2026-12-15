@@ -37,6 +37,19 @@ def decrypt_sensitive(ciphertext: Optional[str]) -> Optional[str]:
         return None
 
 
+def encrypt_bytes(raw_bytes: bytes) -> bytes:
+    return _get_fernet().encrypt(raw_bytes)
+
+
+def decrypt_bytes(cipher_bytes: bytes) -> Optional[bytes]:
+    if not cipher_bytes:
+        return None
+    try:
+        return _get_fernet().decrypt(cipher_bytes)
+    except (InvalidToken, Exception):
+        return None
+
+
 def hash_sensitive(plaintext: Optional[str]) -> Optional[str]:
     if plaintext is None:
         return None

@@ -201,7 +201,7 @@ class StudentService:
         valid_student_cols = {
             "nis", "nisn", "nik", "first_name", "last_name", "gender",
             "rt", "rw", "birth_place", "birth_date", "blood_type", "zip_code",
-            "address", "status", "email", "phone_number", "profile_url"
+            "address", "status", "email", "phone_number", "profile_url", "ktp_photo_id"
         }
         profile_data = {k: v for k, v in clean_update_data.items() if k in valid_student_cols}
 

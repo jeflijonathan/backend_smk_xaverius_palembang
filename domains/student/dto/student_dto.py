@@ -77,6 +77,7 @@ class CreateStudentDTO(BaseModel):
     phone_number: Optional[str] = None
     email: Optional[EmailStr] = None
     profile_url: Optional[str] = None
+    ktp_photo_id: Optional[str] = None
     description: Optional[str] = None
     status: bool = True
 
@@ -127,6 +128,7 @@ class UpdateStudentDTO(BaseModel):
     phone_number: Optional[str] = None
     email: Optional[EmailStr] = None
     profile_url: Optional[str] = None
+    ktp_photo_id: Optional[str] = None
     description: Optional[str] = None
     status: Optional[bool] = None
 
@@ -183,6 +185,7 @@ class StudentResponseDTO(BaseModel):
     email: Optional[str] = None
     phone_number: Optional[str] = None
     profile_url: Optional[str] = None
+    ktp_photo_id: Optional[str] = None
     status: bool = True
     user: Optional[UserStudentResponseDTO] = None
     roles: Optional[List[RoleResponseDTO]] = []

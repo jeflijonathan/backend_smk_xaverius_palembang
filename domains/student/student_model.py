@@ -35,6 +35,7 @@ class StudentModel(Base, Timestamps):
     phone_number = Column(String(20), nullable=True)
     address = Column(String(100), nullable=True)
     profile_url = Column(String(255), nullable=True)
+    ktp_photo_id = Column(String(36), nullable=True)
 
     status = Column(Boolean, default=True, nullable=False)
 
@@ -57,6 +58,9 @@ try:
         cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM students"))]
         if "blood_type" not in cols:
             conn.execute(text("ALTER TABLE students ADD COLUMN blood_type VARCHAR(10) NULL"))
+            conn.commit()
+        if "ktp_photo_id" not in cols:
+            conn.execute(text("ALTER TABLE students ADD COLUMN ktp_photo_id VARCHAR(36) NULL"))
             conn.commit()
 except Exception:
     pass

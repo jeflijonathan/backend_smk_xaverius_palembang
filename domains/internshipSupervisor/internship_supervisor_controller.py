@@ -3,7 +3,7 @@ from fastapi import Depends, Query, status
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
-from domains.auth.auth_middleware import require_roles
+from domains.auth.auth_middleware import get_current_user_payload, require_roles
 from domains.internshipSupervisor.internship_supervisor_service import InternshipSupervisorService
 from domains.internshipSupervisor.dto.internship_supervisor_dto import (
     CreateInternshipRegistrationDTO,
@@ -20,6 +20,8 @@ PKL_REGISTRATION_ROLES = [
     "kurikulum",
     "waka_kurikulum",
     "guru_pembimbing",
+    "pembimbing_iduka",
+    "pembimbing_pkl",
     "kesiswaan",
     "kepala_sekolah",
     "admin",
@@ -142,6 +144,49 @@ class InternshipSupervisorController(
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/me",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["pembimbing_iduka", "pembimbing_pkl"]))],
+        )
+        def get_my_pkl_profile(
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                supervisor_id = payload.get("supervisor_id") or payload.get("sub")
+                data = _service.get_by_id(db, supervisor_id)
+                return cls.handle_success(
+                    data=data,
+                    message="Profil pembimbing PKL berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.put(
+            "/me",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["pembimbing_iduka", "pembimbing_pkl"]))],
+        )
+        def update_my_pkl_profile(
+            data: UpdateInternshipSupervisorDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                supervisor_id = payload.get("supervisor_id") or payload.get("sub")
+                record = _service.update(db, supervisor_id, data)
+                return cls.handle_success(
+                    data=record,
+                    message="Profil pembimbing PKL berhasil diperbarui",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as err:
                 cls.handle_error(detail=str(err))
 

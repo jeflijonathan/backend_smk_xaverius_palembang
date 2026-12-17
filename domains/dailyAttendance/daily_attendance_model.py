@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Date, DateTime, Text, Boolean, ForeignKey
+from sqlalchemy import Column, String, Date, DateTime, Float, Text, Boolean, ForeignKey
 from sqlalchemy.orm import relationship, synonym
 from config.database.db import Base
 from common.consts.timestamps import Timestamps
@@ -149,3 +149,30 @@ class LeaveLetterModel(Base, Timestamps):
         "LetterTypeModel",
         foreign_keys=[id_letter_type],
     )
+
+
+class CounselingFollowUpModel(Base, Timestamps):
+    __tablename__ = "counseling_follow_ups"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    id_student = Column(
+        String(36),
+        ForeignKey("students.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    id_school_information = Column(
+        String(36),
+        ForeignKey("school_informations.id_school_information", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    attendance_pct = Column(Float, nullable=True)
+    problem_note = Column(Text, nullable=False)
+    action_plan = Column(Text, nullable=False)
+    follow_up_status = Column(String(40), default="Perlu Penanganan", nullable=False)
+    counselor_id = Column(String(36), nullable=True)
+    counselor_name = Column(String(255), nullable=True)
+
+    student = relationship("StudentModel", foreign_keys=[id_student])
+    school_information = relationship("SchoolInformationModel", foreign_keys=[id_school_information])

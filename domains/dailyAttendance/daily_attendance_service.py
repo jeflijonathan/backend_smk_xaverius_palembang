@@ -7,6 +7,7 @@ from typing import Dict, Any, List, Optional
 from sqlalchemy import or_, and_
 from sqlalchemy.orm import Session
 from domains.dailyAttendance.daily_attendance_model import (
+    CounselingFollowUpModel,
     DailyStudentAttendanceModel,
     LetterTypeModel,
     LeaveLetterModel,
@@ -14,6 +15,8 @@ from domains.dailyAttendance.daily_attendance_model import (
 from domains.dailyAttendance.daily_attendance_repository import DailyAttendanceRepository
 from domains.dailyAttendance.dto.daily_attendance_dto import (
     BatchDailyAttendanceCreateDto,
+    CounselingFollowUpCreateDto,
+    CounselingFollowUpUpdateDto,
     LetterTypeCreateDto,
     LeaveLetterCreateDto,
     LeaveLetterVerifyDto,
@@ -34,6 +37,7 @@ ALL_CLASSES_STAFF_ROLES = {
     "kurikulum",
     "kesiswaan",
     "kepala_sekolah",
+    "pembimbing_konseling",
     "admin",
     "superadmin",
     "tu",
@@ -54,6 +58,7 @@ class DailyAttendanceService:
             DailyStudentAttendanceModel.__table__.create(bind=db.get_bind(), checkfirst=True)
             LetterTypeModel.__table__.create(bind=db.get_bind(), checkfirst=True)
             LeaveLetterModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+            CounselingFollowUpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
             # Seed jenis surat default jika masih kosong
             if db.query(LetterTypeModel).count() == 0:
                 defaults = [
@@ -2173,3 +2178,364 @@ class DailyAttendanceService:
             "evaluation": evaluation,
             "recent_records": recent_records,
         }
+
+    # ─── Dashboard Pembimbing Konseling (Siswa Kehadiran < 95%) ────────────────
+
+    def _serialize_counseling_follow_up(self, item: CounselingFollowUpModel) -> Dict[str, Any]:
+        return {
+            "id": item.id,
+            "id_student": item.id_student,
+            "id_school_information": item.id_school_information,
+            "attendance_pct": item.attendance_pct,
+            "problem_note": item.problem_note,
+            "action_plan": item.action_plan,
+            "follow_up_status": item.follow_up_status,
+            "counselor_id": item.counselor_id,
+            "counselor_name": item.counselor_name or "-",
+            "created_at": str(item.created_at) if item.created_at else None,
+            "updated_at": str(item.updated_at) if item.updated_at else None,
+        }
+
+    def get_counseling_dashboard(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: Optional[str] = None,
+        semester: str = "ALL",
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Dashboard Pembimbing Konseling: siswa dengan kehadiran < 95% (Buku Induk maupun Presensi Guru/Mapel)."""
+        self._ensure_table(db)
+        base_data = self.get_kesiswaan_dashboard(
+            db,
+            id_school_information=id_school_information,
+            id_class=id_class,
+            semester=semester,
+            user_payload=user_payload,
+        )
+        all_students = base_data.get("student_recap") or []
+        sem_norm = (semester or "ALL").strip().upper()
+
+        # Agregasi presensi dari Guru (StudentAttendanceModel) termasuk siswa kelas yg tidak scan (ALPA)
+        all_student_ids = [s["id_student"] for s in all_students]
+        guru_stats_map: Dict[str, Dict[str, Any]] = {}
+        guru_subjects_map: Dict[str, Dict[tuple, Dict[str, Any]]] = {}
+
+        if all_student_ids:
+            # Peta id_class -> set(id_student) untuk kelas yang sedang dipantau
+            target_class_ids = (
+                [id_class]
+                if id_class and id_class != "ALL"
+                else [c["id_class"] for c in (base_data.get("classes") or [])]
+            )
+            class_student_sets: Dict[str, set] = {}
+            for cid in target_class_ids:
+                cls_stus = self.repository.get_students_by_class_id(db, cid)
+                class_student_sets[cid] = {st.id for st in cls_stus}
+
+            guru_q = db.query(StudentAttendanceModel).filter(
+                StudentAttendanceModel.id_school_information == id_school_information,
+                StudentAttendanceModel.id_class.in_(list(class_student_sets.keys())),
+            )
+
+            # Kelompokkan per sesi (id_class, date, subject_name, jp, teacher_name)
+            session_records: Dict[tuple, Dict[str, str]] = {}
+            for r in guru_q.all():
+                if r.date:
+                    if sem_norm == "GANJIL" and r.date.month < 7:
+                        continue
+                    if sem_norm == "GENAP" and r.date.month >= 7:
+                        continue
+                sess_key = (
+                    r.id_class,
+                    r.date,
+                    r.subject_name or "-",
+                    r.jp or "",
+                    r.teacher_name or "-",
+                )
+                session_records.setdefault(sess_key, {})[r.id_student] = (r.status or "HADIR").upper()
+
+            for (c_id, _dt, subj_name, _jp, t_name), rec_map in session_records.items():
+                cls_st_ids = class_student_sets.get(c_id, set()) | set(rec_map.keys())
+                subj_key = (subj_name, t_name)
+                for sid in cls_st_ids:
+                    if sid not in all_student_ids:
+                        continue
+                    st_bucket = guru_stats_map.setdefault(
+                        sid, {"hadir": 0, "sakit": 0, "izin": 0, "alpa": 0}
+                    )
+                    subj_bucket = guru_subjects_map.setdefault(sid, {}).setdefault(
+                        subj_key,
+                        {
+                            "subject_name": subj_name,
+                            "teacher_name": t_name,
+                            "hadir": 0,
+                            "sakit": 0,
+                            "izin": 0,
+                            "alpa": 0,
+                        },
+                    )
+                    code = rec_map.get(sid, "ALPA")
+                    if code == "HADIR":
+                        st_bucket["hadir"] += 1
+                        subj_bucket["hadir"] += 1
+                    elif code == "SAKIT":
+                        st_bucket["sakit"] += 1
+                        subj_bucket["sakit"] += 1
+                    elif code == "IZIN":
+                        st_bucket["izin"] += 1
+                        subj_bucket["izin"] += 1
+                    else:
+                        st_bucket["alpa"] += 1
+                        subj_bucket["alpa"] += 1
+
+        def _calc_weighted_pct(h: int, s: int, i: int, a: int) -> Optional[float]:
+            tot = h + s + i + a
+            if tot <= 0:
+                return None
+            poin = h * 1.0 + s * 1.0 + i * 0.5
+            return round((poin / tot) * 100.0, 1)
+
+        enriched_flagged = []
+        for s in all_students:
+            sid = s["id_student"]
+            bi_pct = s.get("attendance_pct")
+
+            g_raw = guru_stats_map.get(sid, {"hadir": 0, "sakit": 0, "izin": 0, "alpa": 0})
+            g_tot = g_raw["hadir"] + g_raw["sakit"] + g_raw["izin"] + g_raw["alpa"]
+            g_pct = _calc_weighted_pct(
+                g_raw["hadir"], g_raw["sakit"], g_raw["izin"], g_raw["alpa"]
+            )
+
+            subj_list = []
+            for subj_val in guru_subjects_map.get(sid, {}).values():
+                st_tot = subj_val["hadir"] + subj_val["sakit"] + subj_val["izin"] + subj_val["alpa"]
+                st_pct = _calc_weighted_pct(
+                    subj_val["hadir"], subj_val["sakit"], subj_val["izin"], subj_val["alpa"]
+                )
+                subj_list.append({
+                    **subj_val,
+                    "total_recorded": st_tot,
+                    "attendance_pct": st_pct,
+                })
+            subj_list.sort(key=lambda x: float(x["attendance_pct"] if x["attendance_pct"] is not None else 100.0))
+
+            is_bi_low = bi_pct is not None and float(bi_pct) < 95.0
+            is_guru_low = g_pct is not None and float(g_pct) < 95.0
+            if not is_bi_low and not is_guru_low:
+                continue
+
+            min_pct_candidates = [float(p) for p in (bi_pct, g_pct) if p is not None]
+            effective_min_pct = min(min_pct_candidates) if min_pct_candidates else 0.0
+
+            enriched_flagged.append({
+                **s,
+                "effective_min_pct": effective_min_pct,
+                "buku_induk_summary": {
+                    "hadir": s.get("hadir", 0),
+                    "sakit": s.get("sakit", 0),
+                    "izin": s.get("izin", 0),
+                    "alpa": s.get("alpa", 0),
+                    "total_recorded": s.get("total_recorded", 0),
+                    "attendance_pct": bi_pct,
+                },
+                "guru_summary": {
+                    "hadir": g_raw["hadir"],
+                    "sakit": g_raw["sakit"],
+                    "izin": g_raw["izin"],
+                    "alpa": g_raw["alpa"],
+                    "total_recorded": g_tot,
+                    "attendance_pct": g_pct,
+                },
+                "guru_subjects": subj_list,
+            })
+
+        enriched_flagged.sort(key=lambda x: float(x.get("effective_min_pct") or 0.0))
+
+        student_ids = list({s["id_student"] for s in enriched_flagged})
+        # Juga kumpulkan id_student yang punya subject < 95% (jika ada)
+        follow_ups_by_student: Dict[str, List[Dict[str, Any]]] = {}
+        leave_letters_by_student: Dict[str, List[Dict[str, Any]]] = {}
+
+        if student_ids:
+            notes = (
+                db.query(CounselingFollowUpModel)
+                .filter(
+                    CounselingFollowUpModel.id_school_information == id_school_information,
+                    CounselingFollowUpModel.id_student.in_(student_ids),
+                )
+                .order_by(CounselingFollowUpModel.created_at.desc())
+                .all()
+            )
+            for n in notes:
+                follow_ups_by_student.setdefault(n.id_student, []).append(
+                    self._serialize_counseling_follow_up(n)
+                )
+
+        # Histori surat izin untuk seluruh siswa di kelas/tahun ajaran terpilih
+        leave_q = db.query(LeaveLetterModel).filter(
+            LeaveLetterModel.id_school_information == id_school_information
+        )
+        if id_class and id_class != "ALL":
+            leave_q = leave_q.filter(LeaveLetterModel.id_class == id_class)
+
+        leave_rows = leave_q.order_by(LeaveLetterModel.created_at.desc()).all()
+        leave_letters_out: List[Dict[str, Any]] = []
+        for lr in leave_rows:
+            st_obj = lr.student
+            cls_obj = lr.class_
+            lt_obj = lr.letter_type
+            item_lr = {
+                "id": lr.id_leave_letter,
+                "id_student": lr.id_student,
+                "student_name": f"{st_obj.first_name} {st_obj.last_name or ''}".strip() if st_obj else "-",
+                "nis": st_obj.nis if st_obj else "-",
+                "class_name": cls_obj.name if cls_obj else "-",
+                "letter_type_name": lt_obj.name if lt_obj else "-",
+                "attendance_status": lt_obj.attendance_status if lt_obj else "IZIN",
+                "start_date": lr.start_date.isoformat() if lr.start_date else "",
+                "end_date": lr.end_date.isoformat() if lr.end_date else "",
+                "reason": lr.reason or "",
+                "status": lr.status or "Menunggu",
+                "rejection_reason": lr.rejection_reason or "",
+                "proof_file_url": lr.proof_file_url or "",
+                "submitted_by_name": lr.submitted_by_name or "-",
+                "verified_by_name": lr.verified_by_name or "-",
+                "created_at": str(lr.created_at) if lr.created_at else None,
+            }
+            leave_letters_out.append(item_lr)
+            leave_letters_by_student.setdefault(lr.id_student, []).append(item_lr)
+
+        students_out = []
+        buku_induk_students = []
+        subject_records = []
+        status_counts = {
+            "Perlu Penanganan": 0,
+            "Dalam Konseling": 0,
+            "Pemanggilan Orang Tua": 0,
+            "Selesai": 0,
+        }
+        for s in enriched_flagged:
+            sid = s["id_student"]
+            hist = follow_ups_by_student.get(sid, [])
+            lr_hist = leave_letters_by_student.get(sid, [])
+            latest = hist[0] if hist else None
+            cur_status = latest["follow_up_status"] if latest else "Perlu Penanganan"
+            if cur_status in status_counts:
+                status_counts[cur_status] += 1
+            else:
+                status_counts["Perlu Penanganan"] += 1
+
+            enriched_row = {
+                **s,
+                "latest_status": cur_status,
+                "latest_problem_note": latest["problem_note"] if latest else "",
+                "latest_action_plan": latest["action_plan"] if latest else "",
+                "latest_updated_at": latest["created_at"] if latest else None,
+                "follow_ups": hist,
+                "leave_letters": lr_hist,
+            }
+            students_out.append(enriched_row)
+
+            bi_pct = (s.get("buku_induk_summary") or {}).get("attendance_pct")
+            if bi_pct is not None and float(bi_pct) < 95.0:
+                buku_induk_students.append(enriched_row)
+
+            for sub in s.get("guru_subjects") or []:
+                sub_pct = sub.get("attendance_pct")
+                if sub_pct is not None and float(sub_pct) < 95.0:
+                    subject_records.append({
+                        "id_student": sid,
+                        "nis": s.get("nis", "-"),
+                        "name": s.get("name", "-"),
+                        "class_name": s.get("class_name", "-"),
+                        "subject_name": sub.get("subject_name", "-"),
+                        "teacher_name": sub.get("teacher_name", "-"),
+                        "hadir": sub.get("hadir", 0),
+                        "sakit": sub.get("sakit", 0),
+                        "izin": sub.get("izin", 0),
+                        "alpa": sub.get("alpa", 0),
+                        "total_recorded": sub.get("total_recorded", 0),
+                        "attendance_pct": sub_pct,
+                        "latest_status": cur_status,
+                        "latest_problem_note": latest["problem_note"] if latest else "",
+                        "latest_action_plan": latest["action_plan"] if latest else "",
+                        "follow_ups": hist,
+                        "leave_letters": lr_hist,
+                        "student_ref": enriched_row,
+                    })
+
+        subject_records.sort(key=lambda x: float(x.get("attendance_pct") or 0.0))
+
+        return {
+            "periode": base_data.get("periode", ""),
+            "semester": base_data.get("semester", "ALL"),
+            "classes": base_data.get("classes", []),
+            "selected_class_id": base_data.get("selected_class_id", ""),
+            "total_monitored": len(students_out),
+            "status_counts": status_counts,
+            "students": students_out,
+            "buku_induk_students": buku_induk_students,
+            "subject_records": subject_records,
+            "leave_letters": leave_letters_out,
+        }
+
+    def create_counseling_follow_up(
+        self,
+        db: Session,
+        dto: CounselingFollowUpCreateDto,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self._ensure_table(db)
+        student = (
+            db.query(StudentModel)
+            .filter(StudentModel.id == dto.id_student, StudentModel.deleted_at.is_(None))
+            .first()
+        )
+        if not student:
+            raise ValueError("Data siswa tidak ditemukan.")
+
+        actor_id = user_payload.get("sub") if user_payload else None
+        actor_name = (
+            (user_payload.get("name") or user_payload.get("username") or "Pembimbing Konseling")
+            if user_payload
+            else "Pembimbing Konseling"
+        )
+        rec = CounselingFollowUpModel(
+            id_student=dto.id_student,
+            id_school_information=dto.id_school_information,
+            attendance_pct=dto.attendance_pct,
+            problem_note=dto.problem_note.strip(),
+            action_plan=dto.action_plan.strip(),
+            follow_up_status=(dto.follow_up_status or "Perlu Penanganan").strip(),
+            counselor_id=actor_id,
+            counselor_name=actor_name,
+        )
+        db.add(rec)
+        db.commit()
+        db.refresh(rec)
+        return self._serialize_counseling_follow_up(rec)
+
+    def update_counseling_follow_up(
+        self,
+        db: Session,
+        follow_up_id: str,
+        dto: CounselingFollowUpUpdateDto,
+    ) -> Dict[str, Any]:
+        self._ensure_table(db)
+        rec = (
+            db.query(CounselingFollowUpModel)
+            .filter(CounselingFollowUpModel.id == follow_up_id)
+            .first()
+        )
+        if not rec:
+            raise ValueError("Catatan konseling tidak ditemukan.")
+        if dto.problem_note is not None and dto.problem_note.strip():
+            rec.problem_note = dto.problem_note.strip()
+        if dto.action_plan is not None and dto.action_plan.strip():
+            rec.action_plan = dto.action_plan.strip()
+        if dto.follow_up_status is not None and dto.follow_up_status.strip():
+            rec.follow_up_status = dto.follow_up_status.strip()
+        db.commit()
+        db.refresh(rec)
+        return self._serialize_counseling_follow_up(rec)

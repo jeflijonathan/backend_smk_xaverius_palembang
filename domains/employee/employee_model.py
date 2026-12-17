@@ -1,7 +1,7 @@
 import uuid
-from sqlalchemy import Column, String, ForeignKey, Text, Boolean, Date, Integer
+from sqlalchemy import Column, String, ForeignKey, Text, Boolean, Date, Integer, text
 from sqlalchemy.orm import relationship
-from config.database.db import Base
+from config.database.db import Base, engine
 from common.consts.timestamps import Timestamps
 from common.security.sensitive_data import decrypt_sensitive, mask_ktp
 
@@ -49,6 +49,7 @@ class EmployeeDetailModel(Base, Timestamps):
     phone_number = Column(String(20), unique=True, nullable=True)
     ktp_encrypted = Column(Text, nullable=True)
     ktp_hash = Column(String(64), unique=True, nullable=True, index=True)
+    ktp_photo_id = Column(String(36), nullable=True)
     description = Column(Text, nullable=True)
     
     employee = relationship("EmployeeModel", back_populates="detail")
@@ -119,3 +120,13 @@ class EmployeeModel(Base, Timestamps):
         "ScheduleModel",
         back_populates="duty_teacher"
     )
+
+
+try:
+    with engine.connect() as conn:
+        cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM employee_details"))]
+        if "ktp_photo_id" not in cols:
+            conn.execute(text("ALTER TABLE employee_details ADD COLUMN ktp_photo_id VARCHAR(36) NULL"))
+            conn.commit()
+except Exception:
+    pass

@@ -44,6 +44,21 @@ class LeaveLetterCreateDto(BaseModel):
     proof_file_url: Optional[str] = None
 
 
+class CounselingFollowUpCreateDto(BaseModel):
+    id_student: str = Field(..., min_length=1, max_length=36)
+    id_school_information: str = Field(..., min_length=1, max_length=36)
+    attendance_pct: Optional[float] = None
+    problem_note: str = Field(..., min_length=1)
+    action_plan: str = Field(..., min_length=1)
+    follow_up_status: str = Field("Perlu Penanganan", max_length=40)
+
+
+class CounselingFollowUpUpdateDto(BaseModel):
+    problem_note: Optional[str] = None
+    action_plan: Optional[str] = None
+    follow_up_status: Optional[str] = Field(None, max_length=40)
+
+
 class LeaveLetterVerifyDto(BaseModel):
     action: str = Field(description="Dikonfirmasi atau Ditolak")
     rejection_reason: Optional[str] = None
@@ -58,3 +73,18 @@ class LeaveLetterUpdateDto(BaseModel):
     rejection_reason: Optional[str] = None
     proof_file_id: Optional[str] = None
     proof_file_url: Optional[str] = None
+
+
+class CounselingFollowUpCreateDto(BaseModel):
+    id_student: str = Field(..., min_length=1, max_length=36)
+    id_school_information: str = Field(..., min_length=1, max_length=36)
+    attendance_pct: Optional[float] = None
+    problem_note: str = Field(..., min_length=1)
+    action_plan: str = Field(..., min_length=1)
+    follow_up_status: str = Field("Perlu Penanganan", max_length=40)
+
+
+class CounselingFollowUpUpdateDto(BaseModel):
+    problem_note: Optional[str] = None
+    action_plan: Optional[str] = None
+    follow_up_status: Optional[str] = Field(None, max_length=40)

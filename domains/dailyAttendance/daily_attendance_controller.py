@@ -6,6 +6,8 @@ from common.base.baseController import BaseController
 from domains.dailyAttendance.daily_attendance_service import DailyAttendanceService
 from domains.dailyAttendance.dto.daily_attendance_dto import (
     BatchDailyAttendanceCreateDto,
+    CounselingFollowUpCreateDto,
+    CounselingFollowUpUpdateDto,
     LetterTypeCreateDto,
     LetterTypeToggleDto,
     LetterTypeUpdateDto,
@@ -265,6 +267,7 @@ class DailyAttendanceController(
                 "kepala_sekolah",
                 "kurikulum",
                 "guru_piket",
+                "pembimbing_konseling",
                 "tu",
                 "admin",
                 "superadmin",
@@ -295,6 +298,103 @@ class DailyAttendanceController(
                 cls.handle_error(detail=str(error))
 
         @cls.router.get(
+            "/counseling-dashboard",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([
+                "pembimbing_konseling",
+                "kesiswaan",
+                "wali_kelas",
+                "walikelas",
+                "kepala_sekolah",
+                "guru_piket",
+                "admin",
+                "superadmin",
+            ]))],
+        )
+        def get_counseling_dashboard(
+            id_school_information: str = Query(...),
+            id_class: Optional[str] = Query(None),
+            semester: str = Query("ALL"),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _daily_service.get_counseling_dashboard(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    semester=semester,
+                    user_payload=user_payload,
+                )
+                return cls.handle_success(
+                    data=data,
+                    message="Data pemantauan konseling (< 95%) berhasil diambil.",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post(
+            "/counseling-follow-ups",
+            status_code=status.HTTP_201_CREATED,
+            dependencies=[Depends(require_roles([
+                "pembimbing_konseling",
+                "kesiswaan",
+                "kepala_sekolah",
+                "admin",
+                "superadmin",
+            ]))],
+        )
+        def create_counseling_follow_up(
+            payload: CounselingFollowUpCreateDto,
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _daily_service.create_counseling_follow_up(
+                    db, dto=payload, user_payload=user_payload
+                )
+                return cls.handle_success(
+                    data=res,
+                    message="Catatan dan penanganan konseling berhasil disimpan.",
+                    status_code=status.HTTP_201_CREATED,
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.put(
+            "/counseling-follow-ups/{follow_up_id}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([
+                "pembimbing_konseling",
+                "kesiswaan",
+                "kepala_sekolah",
+                "admin",
+                "superadmin",
+            ]))],
+        )
+        def update_counseling_follow_up(
+            follow_up_id: str,
+            payload: CounselingFollowUpUpdateDto,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _daily_service.update_counseling_follow_up(
+                    db, follow_up_id=follow_up_id, dto=payload
+                )
+                return cls.handle_success(
+                    data=res,
+                    message="Catatan konseling berhasil diperbarui.",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
             "/kesiswaan-dashboard/export-excel",
             status_code=status.HTTP_200_OK,
             dependencies=[Depends(require_roles([
@@ -304,6 +404,7 @@ class DailyAttendanceController(
                 "kepala_sekolah",
                 "kurikulum",
                 "guru_piket",
+                "pembimbing_konseling",
                 "tu",
                 "admin",
                 "superadmin",

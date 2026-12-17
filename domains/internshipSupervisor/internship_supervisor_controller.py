@@ -1,15 +1,23 @@
 from typing import Optional
-from fastapi import Depends, Query, status
+from fastapi import Depends, Query, Response, status
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
 from domains.auth.auth_middleware import get_current_user_payload, require_roles
 from domains.internshipSupervisor.internship_supervisor_service import InternshipSupervisorService
 from domains.internshipSupervisor.dto.internship_supervisor_dto import (
+    ConfirmInternshipAttendanceDTO,
     CreateInternshipRegistrationDTO,
     CreateInternshipSupervisorDTO,
+    CreateLogbookEntryDTO,
+    LogbookAttendanceCheckDTO,
+    SaveFooterSignatureDTO,
+    SaveInternshipAttendanceDTO,
+    SaveInternshipScheduleDTO,
     UpdateInternshipRegistrationDTO,
     UpdateInternshipSupervisorDTO,
+    UpdateLogbookDescriptionDTO,
+    UpdateWorkplaceLocationDTO,
 )
 
 
@@ -144,6 +152,317 @@ class InternshipSupervisorController(
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/schedules/my",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def get_my_schedule(
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                role = _service._get_payload_role(payload)
+                if role in ("siswa", "student"):
+                    data = _service.get_student_schedule(db, payload.get("sub"))
+                else:
+                    sup_id = payload.get("supervisor_id") or payload.get("sub")
+                    data = _service.get_schedules(db, sup_id)
+                return cls.handle_success(
+                    data=data,
+                    message="Jadwal jam pelaksanaan PKL berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/schedules",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+        )
+        def get_schedules(
+            id_internship_supervisor: Optional[str] = Query(None),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                role = _service._get_payload_role(payload)
+                target_id = id_internship_supervisor
+                if role in ("pembimbing_iduka", "pembimbing_pkl"):
+                    target_id = payload.get("supervisor_id") or payload.get("sub")
+                if not target_id:
+                    raise ValueError("id_internship_supervisor wajib diisi.")
+                data = _service.get_schedules(db, target_id)
+                return cls.handle_success(
+                    data=data,
+                    message="Jadwal jam pelaksanaan PKL berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.put(
+            "/schedules",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+        )
+        def save_schedules(
+            data: SaveInternshipScheduleDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                role = _service._get_payload_role(payload)
+                if role in ("pembimbing_iduka", "pembimbing_pkl"):
+                    own_id = payload.get("supervisor_id") or payload.get("sub")
+                    if own_id:
+                        data.id_internship_supervisor = own_id
+                saved = _service.save_schedules(db, data)
+                return cls.handle_success(
+                    data=saved,
+                    message="Pelaksanaan jam masuk, istirahat, dan pulang PKL berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/attendances/registrations",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def get_accessible_pkl_registrations(
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_accessible_registrations(db, payload)
+                return cls.handle_success(
+                    data=data,
+                    message="Daftar peserta PKL berhasil dimuat",
+                )
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/attendances/export-docx",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def export_pkl_attendance_docx(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                doc_bytes = _service.export_attendance_docx(db, id_registration, payload)
+                return Response(
+                    content=doc_bytes,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="Presensi_PKL_{id_registration[:8]}.docx"'
+                    },
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/attendances",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def get_pkl_attendance_sheet(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_attendance_sheet(db, id_registration, payload)
+                return cls.handle_success(
+                    data=data,
+                    message="Lembar presensi kehadiran peserta PKL berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/attendances",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def save_pkl_attendance(
+            data: SaveInternshipAttendanceDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                sheet = _service.save_attendance(db, data, payload)
+                return cls.handle_success(
+                    data=sheet,
+                    message="Presensi kehadiran peserta PKL berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/attendances/confirm",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+        )
+        def confirm_pkl_attendance(
+            data: ConfirmInternshipAttendanceDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                sheet = _service.confirm_attendance(db, data, payload)
+                return cls.handle_success(
+                    data=sheet,
+                    message="Paraf dan konfirmasi Pembimbing IDUKA berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/attendances/footer-signature",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+        )
+        def save_pkl_footer_signature(
+            data: SaveFooterSignatureDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                sheet = _service.save_footer_signature(db, data, payload)
+                return cls.handle_success(
+                    data=sheet,
+                    message="Tanda tangan Pembimbing IDUKA berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.put(
+            "/workplace-location",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+        )
+        def update_workplace_location(
+            data: UpdateWorkplaceLocationDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                updated = _service.update_workplace_location(db, data, payload)
+                return cls.handle_success(
+                    data=updated,
+                    message="Koordinat & radius lokasi kerja IDUKA berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/logbooks",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def get_logbooks(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_logbook_list(db, id_registration, payload)
+                return cls.handle_success(
+                    data=data,
+                    message="Riwayat logbook harian PKL berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/logbooks",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def create_logbook(
+            data: CreateLogbookEntryDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.create_logbook_entry(db, data, payload)
+                return cls.handle_success(
+                    data=res,
+                    message="Entri logbook harian berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.patch(
+            "/logbooks/{logbook_id}/description",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def update_logbook_description(
+            logbook_id: str,
+            data: UpdateLogbookDescriptionDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.update_logbook_description(db, logbook_id, data, payload)
+                return cls.handle_success(
+                    data=res,
+                    message="Deskripsi kegiatan logbook berhasil diperbarui",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/logbooks/check-attendance",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def check_logbook_attendance(
+            data: LogbookAttendanceCheckDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = _service.submit_logbook_attendance(db, data, payload)
+                label = "Absen Masuk" if data.action.lower() == "checkin" else "Absen Pulang"
+                return cls.handle_success(
+                    data=res,
+                    message=f"{label} logbook PKL berhasil diverifikasi dan disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as err:
                 cls.handle_error(detail=str(err))
 

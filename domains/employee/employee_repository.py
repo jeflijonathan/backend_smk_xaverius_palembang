@@ -162,7 +162,7 @@ class EmployeeRepository(BaseMySQLService[EmployeeModel]):
                     if isinstance(v, str) and not v.strip():
                         detail_data[k] = None
 
-                self._apply_ktp_to_detail(db, detail_data, exclude_employee_id=employee_id)
+                self._apply_ktp_to_detail(db, detail_data, exclude_employee_id=None)
 
                 phone_val = detail_data.get("phone_number")
                 if phone_val and str(phone_val).strip():

@@ -41,6 +41,7 @@ class EmployeeDetailBase(BaseModel):
     phone_number: Optional[str] = None
     ktp: Optional[str] = None
     ktp_masked: Optional[str] = None
+    ktp_photo_id: Optional[str] = None
     description: Optional[str] = None
 
     @field_validator('ktp')

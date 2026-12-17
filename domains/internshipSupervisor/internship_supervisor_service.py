@@ -1,17 +1,34 @@
+import base64
+import io
+import math
+import os
+import tempfile
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 from domains.auth.auth_service import hash_password
 from domains.internshipSupervisor.internship_supervisor_model import (
+    InternshipAttendanceModel,
+    InternshipLogbookModel,
     InternshipRegistrationModel,
+    InternshipScheduleModel,
     InternshipSupervisorModel,
 )
 from domains.internshipSupervisor.internship_supervisor_repository import InternshipSupervisorRepository
 from domains.internshipSupervisor.dto.internship_supervisor_dto import (
+    ConfirmInternshipAttendanceDTO,
     CreateInternshipRegistrationDTO,
     CreateInternshipSupervisorDTO,
+    CreateLogbookEntryDTO,
+    LogbookAttendanceCheckDTO,
+    SaveFooterSignatureDTO,
+    SaveInternshipAttendanceDTO,
+    SaveInternshipScheduleDTO,
     UpdateInternshipRegistrationDTO,
     UpdateInternshipSupervisorDTO,
+    UpdateLogbookDescriptionDTO,
+    UpdateWorkplaceLocationDTO,
 )
 from domains.student.student_model import StudentModel
 from domains.classes.class_model import ClassModel, class_student_association
@@ -40,6 +57,9 @@ class InternshipSupervisorService:
             "guru_pembimbing_name": guru_name,
             "nama_pembimbing_1": item.nama_pembimbing_1,
             "nama_pembimbing_2": item.nama_pembimbing_2,
+            "latitude": item.latitude,
+            "longitude": item.longitude,
+            "radius_meters": item.radius_meters if item.radius_meters is not None else 100,
             "status": bool(item.status),
             "created_at": str(item.created_at) if item.created_at else None,
             "updated_at": str(item.updated_at) if item.updated_at else None,
@@ -94,6 +114,9 @@ class InternshipSupervisorService:
             id_guru=id_guru_val,
             nama_pembimbing_1=(data.nama_pembimbing_1.strip() if data.nama_pembimbing_1 and data.nama_pembimbing_1.strip() else pembimbing_iduka_val),
             nama_pembimbing_2=data.nama_pembimbing_2.strip() if data.nama_pembimbing_2 and data.nama_pembimbing_2.strip() else None,
+            latitude=float(data.latitude) if data.latitude is not None else None,
+            longitude=float(data.longitude) if data.longitude is not None else None,
+            radius_meters=int(data.radius_meters) if data.radius_meters is not None else 100,
             status=bool(data.status),
         )
         db.add(record)
@@ -162,6 +185,12 @@ class InternshipSupervisorService:
             record.nama_pimpinan = data.nama_pimpinan.strip()
         if data.id_guru is not None:
             record.id_guru = data.id_guru.strip() if data.id_guru.strip() else None
+        if data.latitude is not None:
+            record.latitude = float(data.latitude)
+        if data.longitude is not None:
+            record.longitude = float(data.longitude)
+        if data.radius_meters is not None:
+            record.radius_meters = int(data.radius_meters)
         if data.nama_pembimbing_1 is not None:
             record.nama_pembimbing_1 = data.nama_pembimbing_1.strip() if data.nama_pembimbing_1.strip() else None
         if data.nama_pembimbing_2 is not None:
@@ -271,6 +300,9 @@ class InternshipSupervisorService:
                 "nomor_telepon": supervisor.nomor_telepon,
                 "nama_pimpinan": supervisor.nama_pimpinan,
                 "guru_pembimbing_name": guru_name,
+                "latitude": supervisor.latitude,
+                "longitude": supervisor.longitude,
+                "radius_meters": supervisor.radius_meters if supervisor.radius_meters is not None else 100,
             }
             if supervisor
             else None,
@@ -432,3 +464,1025 @@ class InternshipSupervisorService:
             raise ValueError("Data registrasi PKL tidak ditemukan.")
         db.delete(reg)
         db.commit()
+
+    DEFAULT_PKL_DAYS = [
+        ("MINGGU", 0, True),
+        ("SENIN", 1, False),
+        ("SELASA", 2, False),
+        ("RABU", 3, False),
+        ("KAMIS", 4, False),
+        ("JUM'AT", 5, False),
+        ("SABTU", 6, False),
+    ]
+
+    def _normalize_day_key(self, raw: str) -> str:
+        clean = (raw or "").strip().upper().replace("'", "")
+        if clean == "JUMAT":
+            return "JUM'AT"
+        return (raw or "").strip().upper()
+
+    def get_schedules(self, db: Session, id_internship_supervisor: str) -> Dict[str, Any]:
+        InternshipScheduleModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        supervisor = self.repo.find_by_id(db, id_internship_supervisor)
+        if not supervisor:
+            raise ValueError("Data tempat PKL (IDUKA) tidak ditemukan.")
+
+        rows = (
+            db.query(InternshipScheduleModel)
+            .filter(InternshipScheduleModel.id_internship_supervisor == id_internship_supervisor)
+            .order_by(InternshipScheduleModel.day_order.asc())
+            .all()
+        )
+        row_map = {self._normalize_day_key(r.day_of_week): r for r in rows}
+
+        days_list: List[Dict[str, Any]] = []
+        for day_name, order_idx, default_holiday in self.DEFAULT_PKL_DAYS:
+            existing = row_map.get(day_name)
+            if existing:
+                days_list.append({
+                    "id": existing.id,
+                    "day_of_week": day_name,
+                    "day_order": order_idx,
+                    "is_holiday": bool(existing.is_holiday),
+                    "jam_masuk": existing.jam_masuk or "",
+                    "jam_istirahat": existing.jam_istirahat or "",
+                    "jam_pulang": existing.jam_pulang or "",
+                })
+            else:
+                days_list.append({
+                    "id": None,
+                    "day_of_week": day_name,
+                    "day_order": order_idx,
+                    "is_holiday": default_holiday,
+                    "jam_masuk": "" if default_holiday else "08:00",
+                    "jam_istirahat": "" if default_holiday else "12:00 - 13:00",
+                    "jam_pulang": "" if default_holiday else "17:00",
+                })
+
+        return {
+            "id_internship_supervisor": supervisor.id,
+            "nama_iduka": supervisor.nama_iduka,
+            "pembimbing_iduka": supervisor.pembimbing_iduka or supervisor.nama_pembimbing_1,
+            "bidang_usaha": supervisor.bidang_usaha,
+            "alamat": supervisor.alamat,
+            "days": days_list,
+        }
+
+    def get_student_schedule(self, db: Session, user_id: str) -> Dict[str, Any]:
+        student = (
+            db.query(StudentModel)
+            .filter(StudentModel.user_id == user_id, StudentModel.deleted_at.is_(None))
+            .first()
+        )
+        if not student:
+            raise ValueError("Data siswa tidak ditemukan.")
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id_student == student.id,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .order_by(InternshipRegistrationModel.created_at.desc())
+            .first()
+        )
+        if not reg:
+            raise ValueError("Anda belum terdaftar pada kegiatan PKL.")
+        return self.get_schedules(db, reg.id_internship_supervisor)
+
+    def save_schedules(self, db: Session, data: SaveInternshipScheduleDTO) -> Dict[str, Any]:
+        InternshipScheduleModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        supervisor = self.repo.find_by_id(db, data.id_internship_supervisor)
+        if not supervisor:
+            raise ValueError("Data tempat PKL (IDUKA) tidak ditemukan.")
+
+        order_map = {name: (idx, hol) for name, idx, hol in self.DEFAULT_PKL_DAYS}
+        incoming_map = {
+            self._normalize_day_key(d.day_of_week): d for d in (data.days or [])
+        }
+
+        existing_rows = (
+            db.query(InternshipScheduleModel)
+            .filter(InternshipScheduleModel.id_internship_supervisor == data.id_internship_supervisor)
+            .all()
+        )
+        existing_map = {self._normalize_day_key(r.day_of_week): r for r in existing_rows}
+
+        for day_name, order_idx, default_holiday in self.DEFAULT_PKL_DAYS:
+            dto_day = incoming_map.get(day_name)
+            is_holiday = bool(dto_day.is_holiday) if dto_day is not None else default_holiday
+            jam_masuk = None if is_holiday else ((dto_day.jam_masuk or "").strip() or None if dto_day else None)
+            jam_istirahat = None if is_holiday else ((dto_day.jam_istirahat or "").strip() or None if dto_day else None)
+            jam_pulang = None if is_holiday else ((dto_day.jam_pulang or "").strip() or None if dto_day else None)
+
+            row = existing_map.get(day_name)
+            if row:
+                row.day_of_week = day_name
+                row.day_order = order_idx
+                row.is_holiday = is_holiday
+                row.jam_masuk = jam_masuk
+                row.jam_istirahat = jam_istirahat
+                row.jam_pulang = jam_pulang
+            else:
+                db.add(
+                    InternshipScheduleModel(
+                        id_internship_supervisor=data.id_internship_supervisor,
+                        day_of_week=day_name,
+                        day_order=order_idx,
+                        is_holiday=is_holiday,
+                        jam_masuk=jam_masuk,
+                        jam_istirahat=jam_istirahat,
+                        jam_pulang=jam_pulang,
+                    )
+                )
+
+        db.commit()
+        return self.get_schedules(db, data.id_internship_supervisor)
+
+    # ─── Presensi Kehadiran Peserta PKL ─────────────────────────────────────────
+
+    _WEEKDAY_TO_KEY = {
+        6: "MINGGU",
+        0: "SENIN",
+        1: "SELASA",
+        2: "RABU",
+        3: "KAMIS",
+        4: "JUM'AT",
+        5: "SABTU",
+    }
+    _WEEKDAY_LABEL_ID = {
+        0: "Senin",
+        1: "Selasa",
+        2: "Rabu",
+        3: "Kamis",
+        4: "Jum'at",
+        5: "Sabtu",
+        6: "Minggu",
+    }
+
+    def _get_payload_role(self, payload: Optional[Dict[str, Any]]) -> str:
+        if not payload:
+            return ""
+        raw = payload.get("active_role") or payload.get("role")
+        if not raw and isinstance(payload.get("roles"), list) and payload["roles"]:
+            raw = payload["roles"][0]
+        return str(raw or "").strip().lower()
+
+    def _assert_registration_access(
+        self,
+        db: Session,
+        reg: InternshipRegistrationModel,
+        payload: Optional[Dict[str, Any]],
+    ) -> None:
+        if not payload:
+            return
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student"):
+            student = (
+                db.query(StudentModel)
+                .filter(StudentModel.user_id == payload.get("sub"), StudentModel.deleted_at.is_(None))
+                .first()
+            )
+            if not student or reg.id_student != student.id:
+                raise ValueError("Anda tidak memiliki akses ke presensi peserta PKL ini.")
+        elif role in ("pembimbing_iduka", "pembimbing_pkl"):
+            sup_id = payload.get("supervisor_id") or payload.get("sub")
+            if sup_id and reg.id_internship_supervisor != sup_id:
+                raise ValueError("Anda tidak memiliki akses ke peserta PKL dari IDUKA lain.")
+
+    def get_accessible_registrations(
+        self,
+        db: Session,
+        payload: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        InternshipRegistrationModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        role = self._get_payload_role(payload)
+        q = (
+            db.query(InternshipRegistrationModel)
+            .options(
+                joinedload(InternshipRegistrationModel.student),
+                joinedload(InternshipRegistrationModel.supervisor).joinedload(
+                    InternshipSupervisorModel.guru_pembimbing
+                ),
+                joinedload(InternshipRegistrationModel.school_information),
+                joinedload(InternshipRegistrationModel.guru_pembimbing),
+            )
+            .filter(InternshipRegistrationModel.deleted_at.is_(None))
+        )
+        if role in ("siswa", "student"):
+            student = (
+                db.query(StudentModel)
+                .filter(StudentModel.user_id == payload.get("sub"), StudentModel.deleted_at.is_(None))
+                .first()
+            )
+            if not student:
+                return []
+            q = q.filter(InternshipRegistrationModel.id_student == student.id)
+        elif role in ("pembimbing_iduka", "pembimbing_pkl"):
+            sup_id = payload.get("supervisor_id") or payload.get("sub")
+            q = q.filter(InternshipRegistrationModel.id_internship_supervisor == sup_id)
+
+        rows = q.order_by(InternshipRegistrationModel.created_at.desc()).all()
+        return [self.serialize_registration(db, r) for r in rows]
+
+    def get_attendance_sheet(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        InternshipAttendanceModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        reg_info = self.serialize_registration(db, reg)
+        sched = self.get_schedules(db, reg.id_internship_supervisor)
+        holiday_keys = {
+            self._normalize_day_key(d["day_of_week"])
+            for d in sched.get("days", [])
+            if d.get("is_holiday")
+        }
+        sched_by_day = {
+            self._normalize_day_key(d["day_of_week"]): d for d in sched.get("days", [])
+        }
+
+        att_rows = (
+            db.query(InternshipAttendanceModel)
+            .filter(InternshipAttendanceModel.id_registration == id_registration)
+            .order_by(InternshipAttendanceModel.attendance_date.asc())
+            .all()
+        )
+
+        workday_index_map: Dict[str, int] = {}
+        if reg.start_date and reg.end_date and reg.end_date >= reg.start_date:
+            cur = reg.start_date
+            hari_ke = 0
+            limit_end = min(reg.end_date, reg.start_date + timedelta(days=366))
+            while cur <= limit_end:
+                day_key = self._WEEKDAY_TO_KEY[cur.weekday()]
+                if day_key not in holiday_keys:
+                    hari_ke += 1
+                    workday_index_map[cur.isoformat()] = hari_ke
+                cur += timedelta(days=1)
+
+        days_out: List[Dict[str, Any]] = []
+        for idx, rec in enumerate(att_rows, start=1):
+            if not rec.attendance_date:
+                continue
+            d_obj = rec.attendance_date
+            d_iso = d_obj.isoformat()
+            day_key = self._WEEKDAY_TO_KEY[d_obj.weekday()]
+            day_sched = sched_by_day.get(day_key, {})
+            days_out.append({
+                "hari_ke": workday_index_map.get(d_iso, idx),
+                "date": d_iso,
+                "day_name": self._WEEKDAY_LABEL_ID[d_obj.weekday()],
+                "date_label": f"{self._WEEKDAY_LABEL_ID[d_obj.weekday()]}, {d_obj.day:02d}-{d_obj.month:02d}-{d_obj.year}",
+                "scheduled_masuk": day_sched.get("jam_masuk") or "",
+                "scheduled_pulang": day_sched.get("jam_pulang") or "",
+                "jam_datang": rec.jam_datang or "",
+                "jam_pulang": rec.jam_pulang or "",
+                "status": rec.status or "HADIR",
+                "ket_tidak_hadir": rec.ket_tidak_hadir or "",
+                "paraf_signature": rec.paraf_signature or "",
+                "is_confirmed": bool(rec.is_confirmed),
+                "confirmed_by": rec.confirmed_by or "",
+            })
+
+        sup_info = reg_info.get("supervisor") or {}
+        return {
+            "id_registration": reg.id,
+            "id_internship_supervisor": reg.id_internship_supervisor,
+            "nama_peserta": reg_info["student"]["name"] if reg_info.get("student") else "-",
+            "nis": reg_info["student"]["nis"] if reg_info.get("student") else "-",
+            "kelas": reg_info["student"]["class_name"] if reg_info.get("student") else "-",
+            "tempat_pkl": sup_info.get("nama_iduka") or "-",
+            "nama_pembimbing_iduka": reg_info.get("pembimbing_iduka") or "-",
+            "nama_guru_pembimbing": reg_info.get("guru_pembimbing_name") or "-",
+            "start_date": reg_info.get("start_date") or "",
+            "end_date": reg_info.get("end_date") or "",
+            "workplace_latitude": sup_info.get("latitude"),
+            "workplace_longitude": sup_info.get("longitude"),
+            "radius_meters": sup_info.get("radius_meters") or 100,
+            "footer_paraf_signature": reg.footer_paraf_signature or "",
+            "rows": days_out,
+        }
+
+    def save_attendance(
+        self,
+        db: Session,
+        data: SaveInternshipAttendanceDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipAttendanceModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        status_val = (data.status or "HADIR").strip().upper()
+        if status_val not in ("HADIR", "LIBUR", "SAKIT", "IZIN", "ALPA"):
+            status_val = "HADIR"
+
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student") and status_val == "HADIR":
+            supervisor = self.repo.find_by_id(db, reg.id_internship_supervisor)
+            if not supervisor:
+                raise ValueError("Data tempat PKL (IDUKA) tidak ditemukan.")
+            if supervisor.latitude is None or supervisor.longitude is None:
+                raise ValueError(
+                    f"Koordinat lokasi kerja ({supervisor.nama_iduka}) belum diatur. Minta Pembimbing IDUKA atau Admin mengatur Latitude & Longitude di data Pembimbing Kerja Praktik."
+                )
+            if data.latitude is None or data.longitude is None:
+                raise ValueError("Koordinat lokasi GPS wajib dikirim untuk mencatat jam kedatangan/pulang.")
+            radius_limit = supervisor.radius_meters if supervisor.radius_meters is not None else 100
+            distance_m = self._haversine_meters(
+                float(data.latitude),
+                float(data.longitude),
+                float(supervisor.latitude),
+                float(supervisor.longitude),
+            )
+            if distance_m > radius_limit:
+                raise ValueError(
+                    f"Absen ditolak! Posisi Anda di luar radius lokasi kerja ({round(distance_m)} meter dari {supervisor.nama_iduka}, batas maksimal {radius_limit} meter)."
+                )
+            if not data.face_image_base64 or not data.liveness_image_base64:
+                raise ValueError("Verifikasi wajah & liveness kamera langsung wajib dilakukan sebelum mencatat jam kedatangan/pulang.")
+            student = (
+                db.query(StudentModel)
+                .filter(StudentModel.id == reg.id_student, StudentModel.deleted_at.is_(None))
+                .first()
+            )
+            if not student:
+                raise ValueError("Data siswa tidak ditemukan.")
+            self._verify_student_face_and_liveness(
+                db,
+                student,
+                data.face_image_base64,
+                data.liveness_image_base64,
+                data.liveness_challenge,
+            )
+
+        rec = (
+            db.query(InternshipAttendanceModel)
+            .filter(
+                InternshipAttendanceModel.id_registration == data.id_registration,
+                InternshipAttendanceModel.attendance_date == data.attendance_date,
+            )
+            .first()
+        )
+        jam_datang = (data.jam_datang or "").strip() or None
+        jam_pulang = (data.jam_pulang or "").strip() or None
+        ket = (data.ket_tidak_hadir or "").strip() or None
+        if status_val in ("LIBUR", "SAKIT", "IZIN", "ALPA"):
+            jam_datang = None
+            jam_pulang = None
+            if status_val == "LIBUR":
+                ket = None
+
+        if rec:
+            rec.jam_datang = jam_datang
+            rec.jam_pulang = jam_pulang
+            rec.status = status_val
+            rec.ket_tidak_hadir = ket
+        else:
+            db.add(
+                InternshipAttendanceModel(
+                    id_registration=data.id_registration,
+                    attendance_date=data.attendance_date,
+                    jam_datang=jam_datang,
+                    jam_pulang=jam_pulang,
+                    status=status_val,
+                    ket_tidak_hadir=ket,
+                )
+            )
+        db.commit()
+        return self.get_attendance_sheet(db, data.id_registration, payload)
+
+    def confirm_attendance(
+        self,
+        db: Session,
+        data: ConfirmInternshipAttendanceDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipAttendanceModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student"):
+            raise ValueError("Hanya Pembimbing IDUKA / Pembimbing Sekolah yang dapat memberikan paraf konfirmasi.")
+
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        rec = (
+            db.query(InternshipAttendanceModel)
+            .filter(
+                InternshipAttendanceModel.id_registration == data.id_registration,
+                InternshipAttendanceModel.attendance_date == data.attendance_date,
+            )
+            .first()
+        )
+        actor_name = payload.get("name") or payload.get("username") or "Pembimbing IDUKA"
+        if rec:
+            rec.paraf_signature = data.paraf_signature
+            rec.is_confirmed = bool(data.is_confirmed)
+            rec.confirmed_by = actor_name
+            rec.confirmed_at = datetime.utcnow()
+        else:
+            db.add(
+                InternshipAttendanceModel(
+                    id_registration=data.id_registration,
+                    attendance_date=data.attendance_date,
+                    status="HADIR",
+                    paraf_signature=data.paraf_signature,
+                    is_confirmed=bool(data.is_confirmed),
+                    confirmed_by=actor_name,
+                    confirmed_at=datetime.utcnow(),
+                )
+            )
+        db.commit()
+        return self.get_attendance_sheet(db, data.id_registration, payload)
+
+    def save_footer_signature(
+        self,
+        db: Session,
+        data: SaveFooterSignatureDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student"):
+            raise ValueError("Hanya Pembimbing IDUKA / Pembimbing Sekolah yang dapat menandatangani dokumen.")
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+        reg.footer_paraf_signature = data.footer_paraf_signature
+        db.commit()
+        return self.get_attendance_sheet(db, data.id_registration, payload)
+
+    def _decode_data_url(self, data_url: str) -> Optional[io.BytesIO]:
+        if not data_url:
+            return None
+        try:
+            raw_b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+            img_bytes = base64.b64decode(raw_b64)
+            return io.BytesIO(img_bytes)
+        except Exception:
+            return None
+
+    def export_attendance_docx(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> bytes:
+        from docx import Document
+        from docx.shared import Inches, Pt
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+
+        sheet = self.get_attendance_sheet(db, id_registration, payload)
+        doc = Document()
+
+        for section in doc.sections:
+            section.top_margin = Inches(0.6)
+            section.bottom_margin = Inches(0.6)
+            section.left_margin = Inches(0.65)
+            section.right_margin = Inches(0.65)
+
+        title = doc.add_paragraph()
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        title_run = title.add_run("PRESENSI KEHADIRAN PESERTA PKL")
+        title_run.bold = True
+        title_run.font.size = Pt(13)
+
+        meta_table = doc.add_table(rows=4, cols=2)
+        meta_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        meta_rows = [
+            ("Nama Peserta Didik", f": {sheet['nama_peserta']}"),
+            ("Tempat PKL", f": {sheet['tempat_pkl']}"),
+            ("Nama Pembimbing IDUKA", f": {sheet['nama_pembimbing_iduka']}"),
+            ("Nama Guru Pembimbing", f": {sheet['nama_guru_pembimbing']}"),
+        ]
+        for idx, (label, val) in enumerate(meta_rows):
+            c0 = meta_table.rows[idx].cells[0]
+            c1 = meta_table.rows[idx].cells[1]
+            c0.width = Inches(2.2)
+            c1.width = Inches(4.8)
+            p0 = c0.paragraphs[0]
+            p0.paragraph_format.space_after = Pt(2)
+            p0.add_run(label).font.size = Pt(10.5)
+            p1 = c1.paragraphs[0]
+            p1.paragraph_format.space_after = Pt(2)
+            r1 = p1.add_run(val)
+            r1.font.size = Pt(10.5)
+            r1.bold = True
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+
+        rows_data = sheet.get("rows", [])
+        table = doc.add_table(rows=2 + len(rows_data), cols=6)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+        # Header merge
+        table.cell(0, 0).merge(table.cell(1, 0))
+        table.cell(0, 1).merge(table.cell(1, 1))
+        table.cell(0, 2).merge(table.cell(0, 3))
+        table.cell(0, 4).merge(table.cell(1, 4))
+        table.cell(0, 5).merge(table.cell(1, 5))
+
+        headers_top = [
+            (0, 0, "Hari\nKe"),
+            (0, 1, "Hari / Tanggal"),
+            (0, 2, "Absensi Kerja"),
+            (1, 2, "Datang"),
+            (1, 3, "Pulang"),
+            (0, 4, "Ket Tidak Hadir"),
+            (0, 5, "Paraf Pembimbing\nIDUKA"),
+        ]
+        for r_i, c_i, text_val in headers_top:
+            cell = table.cell(r_i, c_i)
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            run = p.add_run(text_val)
+            run.bold = True
+            run.font.size = Pt(9.5)
+
+        col_widths = [Inches(0.55), Inches(1.65), Inches(0.85), Inches(0.85), Inches(1.75), Inches(1.45)]
+        for row_idx, item in enumerate(rows_data, start=2):
+            row_cells = table.rows[row_idx].cells
+            for c_i, w in enumerate(col_widths):
+                row_cells[c_i].width = w
+                row_cells[c_i].vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+
+            p_no = row_cells[0].paragraphs[0]
+            p_no.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_no.add_run(str(item["hari_ke"])).font.size = Pt(9.5)
+
+            p_dt = row_cells[1].paragraphs[0]
+            p_dt.add_run(item["date_label"]).font.size = Pt(9.5)
+
+            p_in = row_cells[2].paragraphs[0]
+            p_in.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_in.add_run(item["jam_datang"] or "-").font.size = Pt(9.5)
+
+            p_out = row_cells[3].paragraphs[0]
+            p_out.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_out.add_run(item["jam_pulang"] or "-").font.size = Pt(9.5)
+
+            ket_text = ""
+            if item["status"] == "LIBUR":
+                ket_text = "Libur"
+            elif item["status"] in ("SAKIT", "IZIN", "ALPA"):
+                ket_text = f"{item['status']}" + (f": {item['ket_tidak_hadir']}" if item["ket_tidak_hadir"] else "")
+            elif item["ket_tidak_hadir"]:
+                ket_text = item["ket_tidak_hadir"]
+            p_ket = row_cells[4].paragraphs[0]
+            p_ket.add_run(ket_text or "-").font.size = Pt(9.5)
+
+            p_paraf = row_cells[5].paragraphs[0]
+            p_paraf.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            img_stream = self._decode_data_url(item.get("paraf_signature", ""))
+            if img_stream:
+                p_paraf.add_run().add_picture(img_stream, width=Inches(0.9))
+            elif item.get("is_confirmed"):
+                r_ok = p_paraf.add_run("Terkonfirmasi")
+                r_ok.font.size = Pt(8.5)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(12)
+
+        sig_table = doc.add_table(rows=1, cols=2)
+        sig_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        sig_table.rows[0].cells[0].width = Inches(4.2)
+        sig_cell = sig_table.rows[0].cells[1]
+        sig_cell.width = Inches(2.8)
+        p_sig = sig_cell.paragraphs[0]
+        p_sig.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_lbl = p_sig.add_run("Pembimbing IDUKA\n")
+        r_lbl.bold = True
+        r_lbl.font.size = Pt(10.5)
+
+        footer_img = self._decode_data_url(sheet.get("footer_paraf_signature", ""))
+        if footer_img:
+            p_img = sig_cell.add_paragraph()
+            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_img.add_run().add_picture(footer_img, width=Inches(1.5))
+        else:
+            p_sp = sig_cell.add_paragraph()
+            p_sp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_sp.add_run("\n\n")
+
+        p_name = sig_cell.add_paragraph()
+        p_name.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_nm = p_name.add_run(f"({sheet['nama_pembimbing_iduka']})")
+        r_nm.font.size = Pt(10)
+        r_nm.bold = True
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        return buf.getvalue()
+
+    # ─── Logbook Harian PKL (Geolokasi + Wajah + Liveness) ─────────────────────
+
+    def _haversine_meters(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        r = 6371000.0
+        phi1 = math.radians(lat1)
+        phi2 = math.radians(lat2)
+        dphi = math.radians(lat2 - lat1)
+        dlambda = math.radians(lon2 - lon1)
+        a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+        return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+    def _serialize_logbook(self, item: InternshipLogbookModel) -> Dict[str, Any]:
+        return {
+            "id": item.id,
+            "id_registration": item.id_registration,
+            "entry_date": item.entry_date.isoformat() if item.entry_date else "",
+            "attendance_status": item.attendance_status,
+            "activity_description": item.activity_description or "",
+            "checkin_at": item.checkin_at.isoformat() if item.checkin_at else None,
+            "checkin_lat": item.checkin_lat,
+            "checkin_lng": item.checkin_lng,
+            "checkin_distance_m": round(item.checkin_distance_m, 1) if item.checkin_distance_m is not None else None,
+            "checkin_photo": item.checkin_photo or "",
+            "checkin_face_score": item.checkin_face_score,
+            "checkout_at": item.checkout_at.isoformat() if item.checkout_at else None,
+            "checkout_lat": item.checkout_lat,
+            "checkout_lng": item.checkout_lng,
+            "checkout_distance_m": round(item.checkout_distance_m, 1) if item.checkout_distance_m is not None else None,
+            "checkout_photo": item.checkout_photo or "",
+            "checkout_face_score": item.checkout_face_score,
+            "created_at": str(item.created_at) if item.created_at else None,
+            "updated_at": str(item.updated_at) if item.updated_at else None,
+        }
+
+    def update_workplace_location(
+        self,
+        db: Session,
+        data: UpdateWorkplaceLocationDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student"):
+            raise ValueError("Siswa tidak diperbolehkan mengubah koordinat lokasi kerja.")
+        target_id = data.id_internship_supervisor
+        if role in ("pembimbing_iduka", "pembimbing_pkl"):
+            target_id = payload.get("supervisor_id") or payload.get("sub") or target_id
+
+        supervisor = self.repo.find_by_id(db, target_id)
+        if not supervisor:
+            raise ValueError("Data tempat PKL (IDUKA) tidak ditemukan.")
+        supervisor.latitude = float(data.latitude)
+        supervisor.longitude = float(data.longitude)
+        supervisor.radius_meters = int(data.radius_meters)
+        db.commit()
+        db.refresh(supervisor)
+        return self.serialize(supervisor)
+
+    def get_logbook_list(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        InternshipLogbookModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+        reg_info = self.serialize_registration(db, reg)
+
+        entries = (
+            db.query(InternshipLogbookModel)
+            .filter(InternshipLogbookModel.id_registration == id_registration)
+            .order_by(InternshipLogbookModel.entry_date.desc())
+            .all()
+        )
+        sup_info = reg_info.get("supervisor") or {}
+        return {
+            "id_registration": reg.id,
+            "id_internship_supervisor": reg.id_internship_supervisor,
+            "nama_peserta": reg_info["student"]["name"] if reg_info.get("student") else "-",
+            "kelas": reg_info["student"]["class_name"] if reg_info.get("student") else "-",
+            "tempat_pkl": sup_info.get("nama_iduka") or "-",
+            "workplace_latitude": sup_info.get("latitude"),
+            "workplace_longitude": sup_info.get("longitude"),
+            "radius_meters": sup_info.get("radius_meters") or 100,
+            "entries": [self._serialize_logbook(e) for e in entries],
+        }
+
+    def create_logbook_entry(
+        self,
+        db: Session,
+        data: CreateLogbookEntryDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipLogbookModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        existing = (
+            db.query(InternshipLogbookModel)
+            .filter(
+                InternshipLogbookModel.id_registration == data.id_registration,
+                InternshipLogbookModel.entry_date == data.entry_date,
+            )
+            .first()
+        )
+        if existing:
+            raise ValueError(
+                f"Entri logbook untuk tanggal {data.entry_date.isoformat()} sudah ada. Satu tanggal hanya boleh memiliki satu entri."
+            )
+
+        status_clean = (data.attendance_status or "").strip().capitalize()
+        if status_clean not in ("Kerja", "Libur"):
+            raise ValueError("Status kehadiran harus 'Kerja' atau 'Libur'.")
+
+        desc = (data.activity_description or "").strip()
+        if status_clean == "Kerja" and not desc:
+            raise ValueError("Deskripsi kegiatan wajib diisi untuk status 'Kerja'.")
+
+        entry = InternshipLogbookModel(
+            id_registration=data.id_registration,
+            entry_date=data.entry_date,
+            attendance_status=status_clean,
+            activity_description=None if status_clean == "Libur" else desc,
+        )
+        db.add(entry)
+        db.commit()
+        return self.get_logbook_list(db, data.id_registration, payload)
+
+    def update_logbook_description(
+        self,
+        db: Session,
+        logbook_id: str,
+        data: UpdateLogbookDescriptionDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        entry = (
+            db.query(InternshipLogbookModel)
+            .filter(InternshipLogbookModel.id == logbook_id)
+            .first()
+        )
+        if not entry:
+            raise ValueError("Entri logbook tidak ditemukan.")
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(InternshipRegistrationModel.id == entry.id_registration)
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        if entry.attendance_status != "Kerja":
+            raise ValueError("Deskripsi kegiatan hanya dapat diubah pada entri berstatus 'Kerja'.")
+        desc = (data.activity_description or "").strip()
+        if not desc:
+            raise ValueError("Deskripsi kegiatan wajib diisi.")
+
+        entry.activity_description = desc
+        db.commit()
+        return self.get_logbook_list(db, entry.id_registration, payload)
+
+    def _verify_student_face_and_liveness(
+        self,
+        db: Session,
+        student: StudentModel,
+        face_image_base64: str,
+        liveness_image_base64: str,
+        liveness_challenge: Optional[str] = "TOLEH_KIRI",
+    ) -> float:
+        from domains.uploadFile.upload_file_model import UploadFileModel
+        from domains.attendance.attendance_service import AttendanceService
+
+        student_name = f"{student.first_name} {student.last_name or ''}".strip()
+        if not student.profile_url:
+            raise ValueError(
+                f"Siswa {student_name} belum memiliki foto profil referensi terdaftar untuk verifikasi wajah."
+            )
+        upload_rec = (
+            db.query(UploadFileModel)
+            .filter(UploadFileModel.id == student.profile_url)
+            .first()
+        )
+        if not upload_rec or not upload_rec.file_url:
+            raise ValueError(f"File foto profil referensi siswa {student_name} tidak ditemukan di server.")
+
+        ref_path = upload_rec.file_url
+        if not os.path.isabs(ref_path):
+            ref_path = os.path.join(os.getcwd(), ref_path)
+        if not os.path.exists(ref_path):
+            raise ValueError(f"File foto profil referensi siswa {student_name} tidak tersedia di penyimpanan.")
+
+        def _write_b64_tmp(b64_str: str) -> str:
+            raw = b64_str.split(",", 1)[1] if "," in b64_str else b64_str
+            img_bytes = base64.b64decode(raw)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as f:
+                f.write(img_bytes)
+                return f.name
+
+        tmp_path = None
+        liveness_path = None
+        try:
+            tmp_path = _write_b64_tmp(face_image_base64)
+            liveness_path = _write_b64_tmp(liveness_image_base64)
+
+            att_svc = AttendanceService()
+            att_svc._warmup_deepface_safe()
+            from deepface import DeepFace
+
+            att_svc._resize_image_for_inference(tmp_path)
+            att_svc._resize_image_for_inference(liveness_path)
+
+            main_det = att_svc._extract_main_face_with_spoof(DeepFace, tmp_path)
+            live_det = att_svc._extract_main_face_with_spoof(DeepFace, liveness_path)
+            att_svc._validate_face_distance_and_spoof(tmp_path, main_det, check_spoof=True)
+            att_svc._verify_active_liveness(
+                DeepFace, tmp_path, main_det, liveness_path, live_det, challenge=liveness_challenge
+            )
+
+            verify_res = DeepFace.verify(
+                img1_path=ref_path,
+                img2_path=tmp_path,
+                model_name="ArcFace",
+                detector_backend="yunet",
+                enforce_detection=False,
+                distance_metric="cosine",
+            )
+            distance = float(verify_res.get("distance", 1.0))
+            threshold = float(verify_res.get("threshold", 0.68))
+            verified = bool(verify_res.get("verified")) or distance <= threshold
+            score_pct = round(max(0.0, min(100.0, (1.0 - distance) * 100.0)), 1)
+            if not verified:
+                raise ValueError(
+                    f"Verifikasi wajah ditolak! Wajah tidak cocok dengan foto referensi {student_name} (skor: {score_pct}%). Silakan coba ulang."
+                )
+            return score_pct
+        finally:
+            for p in (tmp_path, liveness_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
+    def submit_logbook_attendance(
+        self,
+        db: Session,
+        data: LogbookAttendanceCheckDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipLogbookModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        supervisor = self.repo.find_by_id(db, reg.id_internship_supervisor)
+        if not supervisor:
+            raise ValueError("Data tempat PKL (IDUKA) tidak ditemukan.")
+        if supervisor.latitude is None or supervisor.longitude is None:
+            raise ValueError(
+                f"Koordinat lokasi kerja ({supervisor.nama_iduka}) belum diatur. Minta Pembimbing IDUKA atau Admin mengatur titik GPS lokasi kerja terlebih dahulu."
+            )
+
+        radius_limit = supervisor.radius_meters if supervisor.radius_meters is not None else 100
+        distance_m = self._haversine_meters(
+            float(data.latitude),
+            float(data.longitude),
+            float(supervisor.latitude),
+            float(supervisor.longitude),
+        )
+        if distance_m > radius_limit:
+            raise ValueError(
+                f"Absen ditolak! Posisi Anda berada di luar radius lokasi kerja ({round(distance_m)} meter dari {supervisor.nama_iduka}, batas maksimal {radius_limit} meter)."
+            )
+
+        student = (
+            db.query(StudentModel)
+            .filter(StudentModel.id == reg.id_student, StudentModel.deleted_at.is_(None))
+            .first()
+        )
+        if not student:
+            raise ValueError("Data siswa tidak ditemukan.")
+
+        action = (data.action or "").strip().lower()
+        if action not in ("checkin", "checkout"):
+            raise ValueError("Aksi absensi harus 'checkin' atau 'checkout'.")
+
+        entry = (
+            db.query(InternshipLogbookModel)
+            .filter(
+                InternshipLogbookModel.id_registration == data.id_registration,
+                InternshipLogbookModel.entry_date == data.entry_date,
+            )
+            .first()
+        )
+
+        if entry and entry.attendance_status == "Libur":
+            raise ValueError("Tanggal ini berstatus 'Libur', tidak memerlukan Absen Masuk/Pulang.")
+        if action == "checkin" and entry and entry.checkin_at is not None:
+            raise ValueError("Absen Masuk untuk tanggal ini sudah tercatat dan tidak dapat diubah.")
+        if action == "checkout":
+            if not entry or entry.checkin_at is None:
+                raise ValueError("Absen Pulang hanya bisa dilakukan setelah Absen Masuk.")
+            if entry.checkout_at is not None:
+                raise ValueError("Absen Pulang untuk tanggal ini sudah tercatat dan tidak dapat diubah.")
+
+        desc = (data.activity_description or "").strip()
+        if action == "checkin" and not entry and not desc:
+            raise ValueError("Deskripsi kegiatan wajib diisi untuk status 'Kerja'.")
+
+        face_score = self._verify_student_face_and_liveness(
+            db,
+            student,
+            data.face_image_base64,
+            data.liveness_image_base64,
+            data.liveness_challenge,
+        )
+
+        now_dt = datetime.now()
+        if not entry:
+            entry = InternshipLogbookModel(
+                id_registration=data.id_registration,
+                entry_date=data.entry_date,
+                attendance_status="Kerja",
+                activity_description=desc,
+            )
+            db.add(entry)
+        elif desc:
+            entry.activity_description = desc
+
+        if action == "checkin":
+            entry.checkin_at = now_dt
+            entry.checkin_lat = float(data.latitude)
+            entry.checkin_lng = float(data.longitude)
+            entry.checkin_distance_m = round(distance_m, 1)
+            entry.checkin_photo = data.face_image_base64
+            entry.checkin_face_score = face_score
+        else:
+            entry.checkout_at = now_dt
+            entry.checkout_lat = float(data.latitude)
+            entry.checkout_lng = float(data.longitude)
+            entry.checkout_distance_m = round(distance_m, 1)
+            entry.checkout_photo = data.face_image_base64
+            entry.checkout_face_score = face_score
+
+        db.commit()
+        return self.get_logbook_list(db, data.id_registration, payload)

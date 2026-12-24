@@ -103,6 +103,8 @@ class InternshipAttendanceModel(Base, Timestamps):
     jam_pulang = Column(String(20), nullable=True)
     status = Column(String(20), default="HADIR", nullable=False)
     ket_tidak_hadir = Column(Text, nullable=True)
+    surat_izin = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
+    surat_izin_filename = Column(String(255), nullable=True)
     paraf_signature = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
     is_confirmed = Column(Boolean, default=False, nullable=False)
     confirmed_by = Column(String(255), nullable=True)
@@ -142,12 +144,48 @@ class InternshipLogbookModel(Base, Timestamps):
     registration = relationship("InternshipRegistrationModel", foreign_keys=[id_registration])
 
 
+class InternshipMajorTpModel(Base, Timestamps):
+    __tablename__ = "internship_major_tps"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    id_major = Column(
+        String(36),
+        ForeignKey("majors.id_major", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    items_json = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
+    updated_by = Column(String(120), nullable=True)
+
+
+class InternshipGradeModel(Base, Timestamps):
+    __tablename__ = "internship_grades"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, nullable=False)
+    id_registration = Column(
+        String(36),
+        ForeignKey("internship_registrations.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    project_title = Column(String(255), nullable=True)
+    items_json = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
+    notes = Column(Text, nullable=True)
+    updated_by = Column(String(120), nullable=True)
+
+    registration = relationship("InternshipRegistrationModel", foreign_keys=[id_registration])
+
+
 try:
     InternshipSupervisorModel.__table__.create(bind=engine, checkfirst=True)
     InternshipRegistrationModel.__table__.create(bind=engine, checkfirst=True)
     InternshipScheduleModel.__table__.create(bind=engine, checkfirst=True)
     InternshipAttendanceModel.__table__.create(bind=engine, checkfirst=True)
     InternshipLogbookModel.__table__.create(bind=engine, checkfirst=True)
+    InternshipMajorTpModel.__table__.create(bind=engine, checkfirst=True)
+    InternshipGradeModel.__table__.create(bind=engine, checkfirst=True)
     with engine.connect() as conn:
         cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM internship_supervisors"))]
         if "id_guru" not in cols:
@@ -168,6 +206,11 @@ try:
             conn.execute(text("ALTER TABLE internship_registrations ADD COLUMN id_guru VARCHAR(36) NULL"))
         if "footer_paraf_signature" not in reg_cols:
             conn.execute(text("ALTER TABLE internship_registrations ADD COLUMN footer_paraf_signature LONGTEXT NULL"))
+        att_cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM internship_attendances"))]
+        if "surat_izin" not in att_cols:
+            conn.execute(text("ALTER TABLE internship_attendances ADD COLUMN surat_izin LONGTEXT NULL"))
+        if "surat_izin_filename" not in att_cols:
+            conn.execute(text("ALTER TABLE internship_attendances ADD COLUMN surat_izin_filename VARCHAR(255) NULL"))
         conn.commit()
 except Exception:
     pass

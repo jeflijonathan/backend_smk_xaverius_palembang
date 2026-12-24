@@ -2,9 +2,9 @@ from fastapi import Depends, status
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
-from domains.auth.auth_middleware import require_roles
+from domains.auth.auth_middleware import get_current_user_payload, require_roles
 from domains.parent.parent_service import ParentService
-from domains.parent.dto.parent_dto import CreateParentDTO, UpdateParentDTO
+from domains.parent.dto.parent_dto import CreateParentDTO, UpdateMyParentProfileDTO, UpdateParentDTO
 
 
 _service = ParentService()
@@ -14,9 +14,11 @@ PARENT_MANAGER_ROLES = ["tu", "kurikulum", "admin", "superadmin"]
 class ParentController(BaseController, prefix="/parents", tags=["Parents"]):
     @classmethod
     def register_routes(cls):
-        cls.router.dependencies.append(Depends(require_roles(PARENT_MANAGER_ROLES)))
-
-        @cls.router.get("/", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PARENT_MANAGER_ROLES))],
+        )
         def get_all(
             pagination: PaginationParams = Depends(),
             db: Session = Depends(get_db),
@@ -38,7 +40,52 @@ class ParentController(BaseController, prefix="/parents", tags=["Parents"]):
             except Exception as err:
                 cls.handle_error(detail=str(err))
 
-        @cls.router.get("/{parent_id}", status_code=status.HTTP_200_OK)
+        @cls.router.get(
+            "/me",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["orang_tua", "parent"]))],
+        )
+        def get_my_parent_profile(
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_my_profile(db, payload)
+                return cls.handle_success(
+                    data=data,
+                    message="Profil orang tua berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_404_NOT_FOUND)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.put(
+            "/me",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["orang_tua", "parent"]))],
+        )
+        def update_my_parent_profile(
+            data: UpdateMyParentProfileDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                updated = _service.update_my_profile(db, payload, data)
+                return cls.handle_success(
+                    data=updated,
+                    message="Profil orang tua berhasil diperbarui",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/{parent_id}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PARENT_MANAGER_ROLES))],
+        )
         def get_by_id(parent_id: str, db: Session = Depends(get_db)):
             try:
                 data = _service.get_by_id(db, parent_id)
@@ -48,7 +95,11 @@ class ParentController(BaseController, prefix="/parents", tags=["Parents"]):
             except Exception as err:
                 cls.handle_error(detail=str(err))
 
-        @cls.router.post("/", status_code=status.HTTP_201_CREATED)
+        @cls.router.post(
+            "/",
+            status_code=status.HTTP_201_CREATED,
+            dependencies=[Depends(require_roles(PARENT_MANAGER_ROLES))],
+        )
         def create_parent(data: CreateParentDTO, db: Session = Depends(get_db)):
             try:
                 record = _service.create(db, data)
@@ -62,7 +113,11 @@ class ParentController(BaseController, prefix="/parents", tags=["Parents"]):
             except Exception as err:
                 cls.handle_error(detail=str(err))
 
-        @cls.router.put("/{parent_id}", status_code=status.HTTP_200_OK)
+        @cls.router.put(
+            "/{parent_id}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PARENT_MANAGER_ROLES))],
+        )
         def update_parent(
             parent_id: str,
             data: UpdateParentDTO,
@@ -78,7 +133,11 @@ class ParentController(BaseController, prefix="/parents", tags=["Parents"]):
             except Exception as err:
                 cls.handle_error(detail=str(err))
 
-        @cls.router.delete("/{parent_id}", status_code=status.HTTP_200_OK)
+        @cls.router.delete(
+            "/{parent_id}",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PARENT_MANAGER_ROLES))],
+        )
         def delete_parent(parent_id: str, db: Session = Depends(get_db)):
             try:
                 _service.delete(db, parent_id)

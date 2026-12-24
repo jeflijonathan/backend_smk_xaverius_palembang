@@ -20,6 +20,7 @@ RAPOR_ROLES = [
     "admin",
     "superadmin",
 ]
+RAPOR_VIEW_ROLES = [*RAPOR_ROLES, "siswa", "student"]
 
 
 class RaporController(BaseController, prefix="/rapor", tags=["Rapor"]):
@@ -28,7 +29,7 @@ class RaporController(BaseController, prefix="/rapor", tags=["Rapor"]):
         @cls.router.get(
             "/classes",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(RAPOR_ROLES))],
+            dependencies=[Depends(require_roles(RAPOR_VIEW_ROLES))],
         )
         def get_classes(
             id_school_information: Optional[str] = Query(None),
@@ -44,7 +45,7 @@ class RaporController(BaseController, prefix="/rapor", tags=["Rapor"]):
         @cls.router.get(
             "/student-report",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(RAPOR_ROLES))],
+            dependencies=[Depends(require_roles(RAPOR_VIEW_ROLES))],
         )
         def get_student_report(
             id_school_information: str = Query(...),
@@ -85,7 +86,7 @@ class RaporController(BaseController, prefix="/rapor", tags=["Rapor"]):
         @cls.router.get(
             "/export-pdf",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(RAPOR_ROLES))],
+            dependencies=[Depends(require_roles(RAPOR_VIEW_ROLES))],
         )
         def export_pdf(
             id_school_information: str = Query(...),

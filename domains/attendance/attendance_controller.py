@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import Depends, status, Query
+from fastapi import Depends, status, Query, Response
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController
@@ -394,6 +394,34 @@ class StudentAttendanceController(
                 return cls.handle_success(
                     data=res,
                     message="Keterangan agenda mengajar berhasil disimpan.",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/export-agenda-docx",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(STAFF_ROLES))],
+        )
+        def export_teaching_agenda_docx(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            subject_name: str = Query(...),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                doc_bytes, filename = _attendance_service.export_teaching_agenda_docx(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    subject_name=subject_name,
+                    user_payload=user_payload,
+                )
+                return Response(
+                    content=doc_bytes,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
                 )
             except Exception as error:
                 cls.handle_error(detail=str(error))

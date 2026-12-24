@@ -1,9 +1,9 @@
 from typing import Any, Dict, List, Optional
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from domains.auth.auth_service import hash_password
 from domains.parent.parent_model import ParentModel, UserParentModel
 from domains.parent.parent_repository import ParentRepository
-from domains.parent.dto.parent_dto import CreateParentDTO, UpdateParentDTO
+from domains.parent.dto.parent_dto import CreateParentDTO, UpdateMyParentProfileDTO, UpdateParentDTO
 
 
 class ParentService:
@@ -164,3 +164,111 @@ class ParentService:
         if user_parent:
             db.delete(user_parent)
         db.commit()
+
+    def get_my_profile(self, db: Session, payload: Dict[str, Any]) -> Dict[str, Any]:
+        from domains.classes.class_model import ClassModel, class_student_association
+        from domains.dailyAttendance.daily_attendance_model import DailyStudentAttendanceModel
+
+        user_id = str(payload.get("sub") or "").strip()
+        parent_user = (
+            db.query(UserParentModel)
+            .options(joinedload(UserParentModel.profile).joinedload(ParentModel.students))
+            .filter(UserParentModel.id == user_id)
+            .first()
+        )
+        if not parent_user or not parent_user.profile:
+            raise ValueError("Profil akun orang tua tidak ditemukan.")
+
+        p = parent_user.profile
+        children_out: List[Dict[str, Any]] = []
+        for s in (p.students or []):
+            if s.deleted_at is not None:
+                continue
+            cls_obj = (
+                db.query(ClassModel)
+                .join(class_student_association, ClassModel.id == class_student_association.c.id_class)
+                .filter(
+                    class_student_association.c.id_student == s.id,
+                    ClassModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            att_rows = (
+                db.query(DailyStudentAttendanceModel)
+                .filter(DailyStudentAttendanceModel.id_student == s.id)
+                .all()
+            )
+            hadir = sum(1 for a in att_rows if (a.status or "").upper() == "H")
+            sakit = sum(1 for a in att_rows if (a.status or "").upper() == "S")
+            izin = sum(1 for a in att_rows if (a.status or "").upper() == "I")
+            alpa = sum(1 for a in att_rows if (a.status or "").upper() == "A")
+            total = hadir + sakit + izin + alpa
+            pct = round(((hadir + sakit + 0.5 * izin) / total) * 100.0, 1) if total > 0 else 100.0
+
+            children_out.append({
+                "id": s.id,
+                "nis": s.nis,
+                "nisn": s.nisn,
+                "name": f"{s.first_name} {s.last_name or ''}".strip(),
+                "class_name": cls_obj.name if cls_obj else "-",
+                "attendance_summary": {
+                    "hadir": hadir,
+                    "sakit": sakit,
+                    "izin": izin,
+                    "alpa": alpa,
+                    "total": total,
+                    "percentage": pct,
+                },
+            })
+
+        return {
+            "id": p.id,
+            "user_id": p.user_id,
+            "username": parent_user.username,
+            "name": p.name,
+            "email": p.email,
+            "phone_number": p.phone_number,
+            "nik": p.nik,
+            "occupation": p.occupation,
+            "income": p.income,
+            "children": children_out,
+        }
+
+    def update_my_profile(
+        self,
+        db: Session,
+        payload: Dict[str, Any],
+        data: UpdateMyParentProfileDTO,
+    ) -> Dict[str, Any]:
+        user_id = str(payload.get("sub") or "").strip()
+        parent_user = (
+            db.query(UserParentModel)
+            .options(joinedload(UserParentModel.profile))
+            .filter(UserParentModel.id == user_id)
+            .first()
+        )
+        if not parent_user or not parent_user.profile:
+            raise ValueError("Profil akun orang tua tidak ditemukan.")
+
+        p = parent_user.profile
+        if data.name is not None and data.name.strip():
+            p.name = data.name.strip()
+        if data.email is not None:
+            em = data.email.strip() or None
+            if em and em != p.email:
+                if db.query(ParentModel).filter(ParentModel.email == em, ParentModel.id != p.id).first():
+                    raise ValueError("Email sudah digunakan oleh akun orang tua lain.")
+            p.email = em
+        if data.phone_number is not None:
+            p.phone_number = data.phone_number.strip() or None
+        if data.occupation is not None:
+            p.occupation = data.occupation.strip() or None
+        if data.income is not None:
+            p.income = data.income.strip() or None
+        if data.password is not None and data.password.strip():
+            if len(data.password.strip()) < 6:
+                raise ValueError("Password baru minimal 6 karakter.")
+            parent_user.password = hash_password(data.password.strip())
+
+        db.commit()
+        return self.get_my_profile(db, payload)

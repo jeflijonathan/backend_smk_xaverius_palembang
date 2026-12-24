@@ -1,16 +1,19 @@
 import base64
 import io
+import json
 import math
 import os
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 from domains.auth.auth_service import hash_password
 from domains.internshipSupervisor.internship_supervisor_model import (
     InternshipAttendanceModel,
+    InternshipGradeModel,
     InternshipLogbookModel,
+    InternshipMajorTpModel,
     InternshipRegistrationModel,
     InternshipScheduleModel,
     InternshipSupervisorModel,
@@ -24,6 +27,8 @@ from domains.internshipSupervisor.dto.internship_supervisor_dto import (
     LogbookAttendanceCheckDTO,
     SaveFooterSignatureDTO,
     SaveInternshipAttendanceDTO,
+    SaveInternshipGradesDTO,
+    SaveInternshipMajorTpDTO,
     SaveInternshipScheduleDTO,
     UpdateInternshipRegistrationDTO,
     UpdateInternshipSupervisorDTO,
@@ -32,6 +37,7 @@ from domains.internshipSupervisor.dto.internship_supervisor_dto import (
 )
 from domains.student.student_model import StudentModel
 from domains.classes.class_model import ClassModel, class_student_association
+from domains.major.major_model import MajorModel
 from domains.schoolInformation.school_information_model import SchoolInformationModel
 
 
@@ -528,7 +534,7 @@ class InternshipSupervisorService:
             "days": days_list,
         }
 
-    def get_student_schedule(self, db: Session, user_id: str) -> Dict[str, Any]:
+    def get_student_supervisor_id(self, db: Session, user_id: str) -> str:
         student = (
             db.query(StudentModel)
             .filter(StudentModel.user_id == user_id, StudentModel.deleted_at.is_(None))
@@ -547,7 +553,11 @@ class InternshipSupervisorService:
         )
         if not reg:
             raise ValueError("Anda belum terdaftar pada kegiatan PKL.")
-        return self.get_schedules(db, reg.id_internship_supervisor)
+        return reg.id_internship_supervisor
+
+    def get_student_schedule(self, db: Session, user_id: str) -> Dict[str, Any]:
+        sup_id = self.get_student_supervisor_id(db, user_id)
+        return self.get_schedules(db, sup_id)
 
     def save_schedules(self, db: Session, data: SaveInternshipScheduleDTO) -> Dict[str, Any]:
         InternshipScheduleModel.__table__.create(bind=db.get_bind(), checkfirst=True)
@@ -680,6 +690,35 @@ class InternshipSupervisorService:
         elif role in ("pembimbing_iduka", "pembimbing_pkl"):
             sup_id = payload.get("supervisor_id") or payload.get("sub")
             q = q.filter(InternshipRegistrationModel.id_internship_supervisor == sup_id)
+        elif role in ("wali_kelas", "walikelas"):
+            from domains.employee.employee_model import EmployeeModel
+            from domains.classes.class_model import ClassDetailModel
+
+            emp = (
+                db.query(EmployeeModel)
+                .filter(EmployeeModel.user_id == payload.get("sub"), EmployeeModel.deleted_at.is_(None))
+                .first()
+            )
+            if not emp:
+                return []
+            guardian_student_ids = [
+                row[0]
+                for row in (
+                    db.query(class_student_association.c.id_student)
+                    .join(ClassModel, ClassModel.id == class_student_association.c.id_class)
+                    .filter(
+                        ClassModel.deleted_at.is_(None),
+                        or_(
+                            ClassModel.id_class_guardian == emp.id,
+                            ClassModel.details.any(ClassDetailModel.id_class_guardian == emp.id),
+                        ),
+                    )
+                    .all()
+                )
+            ]
+            if not guardian_student_ids:
+                return []
+            q = q.filter(InternshipRegistrationModel.id_student.in_(guardian_student_ids))
 
         rows = q.order_by(InternshipRegistrationModel.created_at.desc()).all()
         return [self.serialize_registration(db, r) for r in rows]
@@ -752,10 +791,17 @@ class InternshipSupervisorService:
                 "jam_pulang": rec.jam_pulang or "",
                 "status": rec.status or "HADIR",
                 "ket_tidak_hadir": rec.ket_tidak_hadir or "",
+                "surat_izin": rec.surat_izin or "",
+                "surat_izin_filename": rec.surat_izin_filename or "",
                 "paraf_signature": rec.paraf_signature or "",
                 "is_confirmed": bool(rec.is_confirmed),
                 "confirmed_by": rec.confirmed_by or "",
             })
+
+        today_wib = datetime.now(timezone(timedelta(hours=7))).date()
+        today_key = self._WEEKDAY_TO_KEY[today_wib.weekday()]
+        today_sched = sched_by_day.get(today_key, {})
+        today_is_holiday = (today_key in holiday_keys) or bool(today_sched.get("is_holiday"))
 
         sup_info = reg_info.get("supervisor") or {}
         return {
@@ -769,6 +815,11 @@ class InternshipSupervisorService:
             "nama_guru_pembimbing": reg_info.get("guru_pembimbing_name") or "-",
             "start_date": reg_info.get("start_date") or "",
             "end_date": reg_info.get("end_date") or "",
+            "today_date": today_wib.isoformat(),
+            "today_day_name": self._WEEKDAY_LABEL_ID[today_wib.weekday()],
+            "today_is_holiday": today_is_holiday,
+            "today_scheduled_masuk": today_sched.get("jam_masuk") or "",
+            "today_scheduled_pulang": today_sched.get("jam_pulang") or "",
             "workplace_latitude": sup_info.get("latitude"),
             "workplace_longitude": sup_info.get("longitude"),
             "radius_meters": sup_info.get("radius_meters") or 100,
@@ -800,7 +851,57 @@ class InternshipSupervisorService:
             status_val = "HADIR"
 
         role = self._get_payload_role(payload)
-        if role in ("siswa", "student") and status_val == "HADIR":
+        is_student = role in ("siswa", "student")
+        now_wib = datetime.now(timezone(timedelta(hours=7)))
+        today_wib = now_wib.date()
+        if is_student and data.attendance_date != today_wib:
+            raise ValueError(
+                "Siswa hanya dapat mengisi presensi untuk tanggal hari ini. Penginputan untuk tanggal lain hanya dapat dilakukan oleh Pembimbing PKL atau Pembimbing IDUKA."
+            )
+
+        rec = (
+            db.query(InternshipAttendanceModel)
+            .filter(
+                InternshipAttendanceModel.id_registration == data.id_registration,
+                InternshipAttendanceModel.attendance_date == data.attendance_date,
+            )
+            .first()
+        )
+
+        if is_student and rec:
+            is_pending_checkout = (
+                rec.status == "HADIR" and bool(rec.jam_datang) and not rec.jam_pulang
+            )
+            if not is_pending_checkout:
+                raise ValueError(
+                    f"Presensi untuk tanggal {data.attendance_date.isoformat()} sudah tercatat ({rec.status}). Anda tidak perlu mengisi ulang."
+                )
+            if status_val != "HADIR":
+                raise ValueError(
+                    "Anda sudah melakukan absen datang hari ini. Silakan lanjutkan dengan Absen Pulang."
+                )
+
+        jam_datang = (data.jam_datang or "").strip() or None
+        jam_pulang = (data.jam_pulang or "").strip() or None
+        ket = (data.ket_tidak_hadir or "").strip() or None
+        if status_val == "HADIR":
+            if is_student:
+                now_hhmm = now_wib.strftime("%H:%M")
+                if rec and rec.status == "HADIR" and rec.jam_datang and not rec.jam_pulang:
+                    jam_datang = rec.jam_datang
+                    jam_pulang = now_hhmm
+                else:
+                    jam_datang = now_hhmm
+                    jam_pulang = rec.jam_pulang if (rec and rec.jam_pulang) else None
+            elif rec:
+                if not jam_datang and rec.jam_datang:
+                    jam_datang = rec.jam_datang
+                if not jam_pulang and rec.jam_pulang:
+                    jam_pulang = rec.jam_pulang
+
+        if is_student and status_val == "HADIR":
+            if not jam_datang:
+                raise ValueError("Jam datang wajib diisi terlebih dahulu.")
             supervisor = self.repo.find_by_id(db, reg.id_internship_supervisor)
             if not supervisor:
                 raise ValueError("Data tempat PKL (IDUKA) tidak ditemukan.")
@@ -821,8 +922,8 @@ class InternshipSupervisorService:
                 raise ValueError(
                     f"Absen ditolak! Posisi Anda di luar radius lokasi kerja ({round(distance_m)} meter dari {supervisor.nama_iduka}, batas maksimal {radius_limit} meter)."
                 )
-            if not data.face_image_base64 or not data.liveness_image_base64:
-                raise ValueError("Verifikasi wajah & liveness kamera langsung wajib dilakukan sebelum mencatat jam kedatangan/pulang.")
+            if not data.face_image_base64:
+                raise ValueError("Verifikasi wajah kamera langsung wajib dilakukan sebelum mencatat jam kedatangan/pulang.")
             student = (
                 db.query(StudentModel)
                 .filter(StudentModel.id == reg.id_student, StudentModel.deleted_at.is_(None))
@@ -838,28 +939,31 @@ class InternshipSupervisorService:
                 data.liveness_challenge,
             )
 
-        rec = (
-            db.query(InternshipAttendanceModel)
-            .filter(
-                InternshipAttendanceModel.id_registration == data.id_registration,
-                InternshipAttendanceModel.attendance_date == data.attendance_date,
-            )
-            .first()
-        )
-        jam_datang = (data.jam_datang or "").strip() or None
-        jam_pulang = (data.jam_pulang or "").strip() or None
-        ket = (data.ket_tidak_hadir or "").strip() or None
-        if status_val in ("LIBUR", "SAKIT", "IZIN", "ALPA"):
+        if status_val == "LIBUR":
+            if not ket:
+                raise ValueError("Keterangan alasan libur wajib diisi.")
             jam_datang = None
             jam_pulang = None
-            if status_val == "LIBUR":
-                ket = None
+        elif status_val in ("SAKIT", "IZIN", "ALPA"):
+            jam_datang = None
+            jam_pulang = None
+
+        surat_izin_val = (data.surat_izin or "").strip() or None
+        surat_izin_filename_val = (data.surat_izin_filename or "").strip() or None
+        if status_val != "IZIN":
+            surat_izin_val = None
+            surat_izin_filename_val = None
+        elif rec and not surat_izin_val:
+            surat_izin_val = rec.surat_izin
+            surat_izin_filename_val = rec.surat_izin_filename
 
         if rec:
             rec.jam_datang = jam_datang
             rec.jam_pulang = jam_pulang
             rec.status = status_val
             rec.ket_tidak_hadir = ket
+            rec.surat_izin = surat_izin_val
+            rec.surat_izin_filename = surat_izin_filename_val
         else:
             db.add(
                 InternshipAttendanceModel(
@@ -869,6 +973,8 @@ class InternshipSupervisorService:
                     jam_pulang=jam_pulang,
                     status=status_val,
                     ket_tidak_hadir=ket,
+                    surat_izin=surat_izin_val,
+                    surat_izin_filename=surat_izin_filename_val,
                 )
             )
         db.commit()
@@ -1197,6 +1303,15 @@ class InternshipSupervisorService:
             .order_by(InternshipLogbookModel.entry_date.desc())
             .all()
         )
+        att_rows = (
+            db.query(InternshipAttendanceModel)
+            .filter(
+                InternshipAttendanceModel.id_registration == id_registration,
+                InternshipAttendanceModel.status == "HADIR",
+            )
+            .order_by(InternshipAttendanceModel.attendance_date.desc())
+            .all()
+        )
         sup_info = reg_info.get("supervisor") or {}
         return {
             "id_registration": reg.id,
@@ -1207,6 +1322,16 @@ class InternshipSupervisorService:
             "workplace_latitude": sup_info.get("latitude"),
             "workplace_longitude": sup_info.get("longitude"),
             "radius_meters": sup_info.get("radius_meters") or 100,
+            "attendance_dates": [
+                {
+                    "date": a.attendance_date.isoformat(),
+                    "jam_datang": a.jam_datang or "",
+                    "jam_pulang": a.jam_pulang or "",
+                    "status": a.status or "HADIR",
+                }
+                for a in att_rows
+                if a.attendance_date
+            ],
             "entries": [self._serialize_logbook(e) for e in entries],
         }
 
@@ -1237,28 +1362,802 @@ class InternshipSupervisorService:
             )
             .first()
         )
-        if existing:
-            raise ValueError(
-                f"Entri logbook untuk tanggal {data.entry_date.isoformat()} sudah ada. Satu tanggal hanya boleh memiliki satu entri."
-            )
-
-        status_clean = (data.attendance_status or "").strip().capitalize()
+        status_clean = (data.attendance_status or "Kerja").strip().capitalize()
         if status_clean not in ("Kerja", "Libur"):
             raise ValueError("Status kehadiran harus 'Kerja' atau 'Libur'.")
 
+        if status_clean == "Kerja":
+            att_match = (
+                db.query(InternshipAttendanceModel)
+                .filter(
+                    InternshipAttendanceModel.id_registration == data.id_registration,
+                    InternshipAttendanceModel.attendance_date == data.entry_date,
+                    InternshipAttendanceModel.status == "HADIR",
+                )
+                .first()
+            )
+            if not att_match:
+                raise ValueError(
+                    f"Tanggal {data.entry_date.isoformat()} belum tercatat Hadir pada Presensi Peserta PKL. Silakan isi presensi kehadiran terlebih dahulu."
+                )
+
         desc = (data.activity_description or "").strip()
         if status_clean == "Kerja" and not desc:
-            raise ValueError("Deskripsi kegiatan wajib diisi untuk status 'Kerja'.")
+            raise ValueError("Deskripsi kegiatan wajib diisi.")
 
-        entry = InternshipLogbookModel(
-            id_registration=data.id_registration,
-            entry_date=data.entry_date,
-            attendance_status=status_clean,
-            activity_description=None if status_clean == "Libur" else desc,
-        )
-        db.add(entry)
+        if existing:
+            existing.activity_description = None if status_clean == "Libur" else desc
+        else:
+            entry = InternshipLogbookModel(
+                id_registration=data.id_registration,
+                entry_date=data.entry_date,
+                attendance_status=status_clean,
+                activity_description=None if status_clean == "Libur" else desc,
+            )
+            db.add(entry)
         db.commit()
         return self.get_logbook_list(db, data.id_registration, payload)
+
+    # ─── Penilaian PKL (TP & Sub-TP) ────────────────────────────────────────────
+
+    _DEFAULT_GRADE_TP_ITEMS = [
+        {
+            "id": "tp-1",
+            "code": "1",
+            "title": "Menerapkan soft skills yang dibutuhkan dalam dunia kerja (tempat PKL)",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-1-1",
+                    "code": "1.1",
+                    "title": "Menunjukkan integritas (antara lain jujur, disiplin, komitmen dan tanggung jawab)",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-1-2",
+                    "code": "1.2",
+                    "title": "Memiliki etos kerja",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-1-3",
+                    "code": "1.3",
+                    "title": "Menunjukkan kemandirian, Menunjukkan Kerjasama",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-1-4",
+                    "code": "1.4",
+                    "title": "Menunjukkan kepedulian sosial dan lingkungan",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+        {
+            "id": "tp-2",
+            "code": "2",
+            "title": "Menerapkan norma, POS dan K3LH yang ada pada dunia kerja (tempat PKL)",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-2-1",
+                    "code": "2.1",
+                    "title": "Menggunakan APD dengan tertib dan benar",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-2-2",
+                    "code": "2.2",
+                    "title": "Melaksanakan pekerjaan sesuai POS",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+        {
+            "id": "tp-3",
+            "code": "3",
+            "title": "Menerapkan kompetensi teknis pada pekerjaan sesuai POS",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-3-1",
+                    "code": "3.1",
+                    "title": "(disesuaikan dengan alur tujuan pembelajaran)",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+        {
+            "id": "tp-4",
+            "code": "4",
+            "title": "Memahami alur bisnis dunia kerja tempat PKL dan wawasan",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-4-1",
+                    "code": "4.1",
+                    "title": "Menganalisis peluang wirausaha pada lingkungan kerja",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-4-2",
+                    "code": "4.2",
+                    "title": "Menerapkan kemandirian dalam mengambil inisiatif dan mengembangkan keterampilan",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-4-3",
+                    "code": "4.3",
+                    "title": "Memahami pasar potensial, tren industry dan kebutuhan pelanggan",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+    ]
+
+    @staticmethod
+    def _format_tp_phrase(title: str) -> str:
+        cleaned = (title or "").strip().rstrip(".")
+        if not cleaned:
+            return "tujuan pembelajaran"
+        if len(cleaned) > 1 and cleaned[0].isupper() and cleaned[1].islower():
+            return cleaned[0].lower() + cleaned[1:]
+        return cleaned
+
+    def _build_tp_description(self, title: str, score: Optional[float]) -> str:
+        if score is None:
+            return ""
+        tp_text = self._format_tp_phrase(title)
+        if score > 90:
+            return f"Siswa mampu {tp_text} dengan sangat baik."
+        if score >= 81:
+            return f"Siswa mampu {tp_text} dengan baik."
+        if score >= 75:
+            return f"Siswa mampu {tp_text} dengan cukup baik."
+        return f"Siswa kurang baik dalam {tp_text} sesuai target industri."
+
+    def _compute_node_recursive(self, node: Dict[str, Any], code: str) -> Dict[str, Any]:
+        children_in = node.get("sub_items") or []
+        children_out: List[Dict[str, Any]] = []
+        child_scores: List[float] = []
+
+        for c_idx, child in enumerate(children_in, start=1):
+            c_out = self._compute_node_recursive(child, f"{code}.{c_idx}")
+            children_out.append(c_out)
+            if c_out.get("score") is not None:
+                child_scores.append(float(c_out["score"]))
+
+        if children_out:
+            node_score = round(sum(child_scores) / len(child_scores), 2) if child_scores else None
+        else:
+            raw_sc = node.get("score")
+            node_score = round(float(raw_sc), 2) if (raw_sc is not None and raw_sc != "") else None
+
+        ketercapaian_val = ("Ya" if node_score >= 75 else "Tidak") if node_score is not None else ""
+
+        return {
+            "id": str(node.get("id") or f"tp-{code.replace('.', '-')}"),
+            "code": code,
+            "title": str(node.get("title") or "").strip(),
+            "ketercapaian": ketercapaian_val,
+            "score": node_score,
+            "sub_items": children_out,
+        }
+
+    def _compute_grade_items(self, raw_items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        computed_items: List[Dict[str, Any]] = []
+        tp_scores: List[float] = []
+
+        for idx, tp in enumerate(raw_items, start=1):
+            tp_out = self._compute_node_recursive(tp, str(idx))
+            tp_score = tp_out.get("score")
+            if tp_score is not None:
+                tp_scores.append(float(tp_score))
+            tp_out["description"] = self._build_tp_description(tp_out["title"], tp_score)
+            computed_items.append(tp_out)
+
+        final_score = round(sum(tp_scores) / len(tp_scores), 2) if tp_scores else None
+        return {
+            "items": computed_items,
+            "final_score": final_score,
+        }
+
+    def _normalize_node_recursive(self, node: Dict[str, Any], code: str) -> Dict[str, Any]:
+        subs = [
+            self._normalize_node_recursive(sub, f"{code}.{s_idx}")
+            for s_idx, sub in enumerate(node.get("sub_items") or [], start=1)
+        ]
+        return {
+            "id": str(node.get("id") or f"tp-{code.replace('.', '-')}"),
+            "code": code,
+            "title": str(node.get("title") or "").strip(),
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": subs,
+        }
+
+    def _normalize_major_tp_items(self, raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            self._normalize_node_recursive(tp, str(idx))
+            for idx, tp in enumerate(raw_items, start=1)
+        ]
+
+    def get_major_tp(self, db: Session, id_major: str) -> Dict[str, Any]:
+        InternshipMajorTpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        major = (
+            db.query(MajorModel)
+            .filter(MajorModel.id_major == id_major, MajorModel.deleted_at.is_(None))
+            .first()
+        )
+        if not major:
+            raise ValueError("Data jurusan tidak ditemukan.")
+
+        rec = (
+            db.query(InternshipMajorTpModel)
+            .filter(InternshipMajorTpModel.id_major == id_major)
+            .first()
+        )
+        raw_items = json.loads(json.dumps(self._DEFAULT_GRADE_TP_ITEMS))
+        if rec and rec.items_json:
+            try:
+                parsed = json.loads(rec.items_json)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    raw_items = parsed
+            except Exception:
+                pass
+
+        return {
+            "id_major": major.id_major,
+            "major_name": major.name,
+            "items": self._normalize_major_tp_items(raw_items),
+            "updated_by": rec.updated_by if rec else "",
+        }
+
+    def save_major_tp(
+        self,
+        db: Session,
+        data: SaveInternshipMajorTpDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipMajorTpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        role = self._get_payload_role(payload)
+        if role != "kaprodi":
+            raise ValueError("Akses ditolak: Hanya role Kaprodi yang dapat menginput/mengubah TP PKL jurusan.")
+
+        major = (
+            db.query(MajorModel)
+            .filter(MajorModel.id_major == data.id_major, MajorModel.deleted_at.is_(None))
+            .first()
+        )
+        if not major:
+            raise ValueError("Data jurusan tidak ditemukan.")
+
+        serialized = [
+            tp.model_dump() if hasattr(tp, "model_dump") else tp.dict()
+            for tp in data.items
+        ]
+        normalized = self._normalize_major_tp_items(serialized)
+        editor = str(payload.get("full_name") or payload.get("username") or "Kaprodi")
+
+        rec = (
+            db.query(InternshipMajorTpModel)
+            .filter(InternshipMajorTpModel.id_major == data.id_major)
+            .first()
+        )
+        if rec:
+            rec.items_json = json.dumps(normalized, ensure_ascii=False)
+            rec.updated_by = editor
+        else:
+            db.add(
+                InternshipMajorTpModel(
+                    id_major=data.id_major,
+                    items_json=json.dumps(normalized, ensure_ascii=False),
+                    updated_by=editor,
+                )
+            )
+        db.commit()
+        return self.get_major_tp(db, data.id_major)
+
+    def _merge_node_recursive(
+        self,
+        tmpl_node: Dict[str, Any],
+        saved_by_id: Dict[str, Dict[str, Any]],
+        saved_by_code: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        match = saved_by_id.get(str(tmpl_node.get("id"))) or saved_by_code.get(str(tmpl_node.get("code"))) or {}
+        child_tmpls = tmpl_node.get("sub_items") or []
+        saved_children = match.get("sub_items") or []
+        c_by_id = {str(c.get("id")): c for c in saved_children if c.get("id")}
+        c_by_code = {str(c.get("code")): c for c in saved_children if c.get("code")}
+
+        children_out = [
+            self._merge_node_recursive(c, c_by_id, c_by_code)
+            for c in child_tmpls
+        ]
+        return {
+            "id": tmpl_node["id"],
+            "code": tmpl_node["code"],
+            "title": tmpl_node["title"],
+            "ketercapaian": match.get("ketercapaian") or "",
+            "score": match.get("score") if not children_out else None,
+            "sub_items": children_out,
+        }
+
+    def _merge_major_tp_with_saved_grades(
+        self,
+        major_items: List[Dict[str, Any]],
+        saved_items: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        saved_tp_by_id = {str(t.get("id")): t for t in saved_items if t.get("id")}
+        saved_tp_by_code = {str(t.get("code")): t for t in saved_items if t.get("code")}
+        return [
+            self._merge_node_recursive(tp, saved_tp_by_id, saved_tp_by_code)
+            for tp in major_items
+        ]
+
+    def get_grades(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        InternshipGradeModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        InternshipMajorTpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        reg_info = self.serialize_registration(db, reg)
+        grade_rec = (
+            db.query(InternshipGradeModel)
+            .filter(InternshipGradeModel.id_registration == id_registration)
+            .first()
+        )
+
+        # Resolve student's major from their class
+        student_cls = (
+            db.query(ClassModel)
+            .join(class_student_association, ClassModel.id == class_student_association.c.id_class)
+            .filter(
+                class_student_association.c.id_student == reg.id_student,
+                ClassModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        major_obj = (
+            db.query(MajorModel)
+            .filter(MajorModel.id_major == student_cls.id_major, MajorModel.deleted_at.is_(None))
+            .first()
+            if (student_cls and student_cls.id_major)
+            else None
+        )
+        major_tp_rec = (
+            db.query(InternshipMajorTpModel)
+            .filter(InternshipMajorTpModel.id_major == major_obj.id_major)
+            .first()
+            if major_obj
+            else None
+        )
+
+        template_items = json.loads(json.dumps(self._DEFAULT_GRADE_TP_ITEMS))
+        if major_tp_rec and major_tp_rec.items_json:
+            try:
+                parsed_major = json.loads(major_tp_rec.items_json)
+                if isinstance(parsed_major, list) and len(parsed_major) > 0:
+                    template_items = self._normalize_major_tp_items(parsed_major)
+            except Exception:
+                pass
+
+        saved_items: List[Dict[str, Any]] = []
+        if grade_rec and grade_rec.items_json:
+            try:
+                parsed_saved = json.loads(grade_rec.items_json)
+                if isinstance(parsed_saved, list):
+                    saved_items = parsed_saved
+            except Exception:
+                pass
+
+        raw_items = self._merge_major_tp_with_saved_grades(template_items, saved_items)
+        computed = self._compute_grade_items(raw_items)
+
+        att_rows = (
+            db.query(InternshipAttendanceModel)
+            .filter(InternshipAttendanceModel.id_registration == id_registration)
+            .all()
+        )
+        sakit_count = sum(1 for r in att_rows if (r.status or "").upper() == "SAKIT")
+        izin_count = sum(1 for r in att_rows if (r.status or "").upper() == "IZIN")
+        alpa_count = sum(1 for r in att_rows if (r.status or "").upper() == "ALPA")
+
+        from domains.employee.employee_model import EmployeeModel
+        from domains.users.user_model import UserModel
+        from domains.auth.role_model import RoleModel
+        kepsek_emp = (
+            db.query(EmployeeModel)
+            .join(UserModel, EmployeeModel.user_id == UserModel.id)
+            .join(UserModel.roles)
+            .filter(RoleModel.name.ilike("%kepala%sekolah%"), EmployeeModel.deleted_at.is_(None))
+            .first()
+        )
+        kepsek_name = (
+            (getattr(kepsek_emp, "formatted_name", None) or f"{kepsek_emp.first_name} {kepsek_emp.last_name or ''}".strip())
+            if kepsek_emp
+            else "-"
+        )
+        kepsek_niy = getattr(kepsek_emp, "niy", None) or "-" if kepsek_emp else "-"
+
+        sup_info = reg_info.get("supervisor") or {}
+        return {
+            "id_registration": reg.id,
+            "nama_peserta": reg_info["student"]["name"] if reg_info.get("student") else "-",
+            "nis": reg_info["student"]["nis"] if reg_info.get("student") else "-",
+            "nisn": reg_info["student"].get("nisn") if reg_info.get("student") else "-",
+            "kelas": reg_info["student"]["class_name"] if reg_info.get("student") else "-",
+            "major_name": major_obj.name if major_obj else "-",
+            "periode": reg_info.get("periode") or "-",
+            "start_date": reg_info.get("start_date") or "",
+            "end_date": reg_info.get("end_date") or "",
+            "tempat_pkl": sup_info.get("nama_iduka") or "-",
+            "nama_pembimbing_iduka": reg_info.get("pembimbing_iduka") or "-",
+            "nama_guru_pembimbing": reg_info.get("guru_pembimbing_name") or "-",
+            "kepala_sekolah": {
+                "name": kepsek_name,
+                "niy": kepsek_niy,
+            },
+            "project_title": grade_rec.project_title if grade_rec else "",
+            "notes": grade_rec.notes if grade_rec else "",
+            "items": computed["items"],
+            "final_score": computed["final_score"],
+            "attendance_summary": {
+                "sakit": sakit_count,
+                "izin": izin_count,
+                "alpa": alpa_count,
+            },
+            "updated_by": grade_rec.updated_by if grade_rec else "",
+        }
+
+    def save_grades(
+        self,
+        db: Session,
+        data: SaveInternshipGradesDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipGradeModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student"):
+            raise ValueError("Siswa tidak dapat mengubah nilai PKL. Hanya Pembimbing PKL / Pembimbing IDUKA yang dapat menginput nilai.")
+
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        serialized_items = []
+        for tp in data.items:
+            tp_dict = tp.model_dump() if hasattr(tp, "model_dump") else tp.dict()
+            for sub in tp_dict.get("sub_items") or []:
+                sc = sub.get("score")
+                if sc is not None and (sc < 0 or sc > 100):
+                    raise ValueError(f"Nilai untuk '{sub.get('title')}' harus antara 0 sampai 100.")
+            sc_tp = tp_dict.get("score")
+            if sc_tp is not None and (sc_tp < 0 or sc_tp > 100):
+                raise ValueError(f"Nilai untuk '{tp_dict.get('title')}' harus antara 0 sampai 100.")
+            serialized_items.append(tp_dict)
+
+        computed = self._compute_grade_items(serialized_items)
+        editor = str(payload.get("full_name") or payload.get("username") or "Pembimbing")
+
+        rec = (
+            db.query(InternshipGradeModel)
+            .filter(InternshipGradeModel.id_registration == data.id_registration)
+            .first()
+        )
+        if rec:
+            rec.project_title = (data.project_title or "").strip() or None
+            rec.notes = (data.notes or "").strip() or None
+            rec.items_json = json.dumps(computed["items"], ensure_ascii=False)
+            rec.updated_by = editor
+        else:
+            db.add(
+                InternshipGradeModel(
+                    id_registration=data.id_registration,
+                    project_title=(data.project_title or "").strip() or None,
+                    notes=(data.notes or "").strip() or None,
+                    items_json=json.dumps(computed["items"], ensure_ascii=False),
+                    updated_by=editor,
+                )
+            )
+        db.commit()
+        return self.get_grades(db, data.id_registration, payload)
+
+    def export_grades_docx(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> io.BytesIO:
+        from docx import Document
+        from docx.shared import Pt, Cm
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT
+
+        data = self.get_grades(db, id_registration, payload)
+        doc = Document()
+        for section in doc.sections:
+            section.top_margin = Cm(1.5)
+            section.bottom_margin = Cm(1.5)
+            section.left_margin = Cm(1.8)
+            section.right_margin = Cm(1.8)
+
+        title = doc.add_paragraph()
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r1 = title.add_run("DAFTAR NILAI MURID MATA PELAJARAN PKL\n")
+        r1.bold = True
+        r1.font.size = Pt(12)
+        r2 = title.add_run("SMK XAVERIUS PALEMBANG\n")
+        r2.bold = True
+        r2.font.size = Pt(12)
+        r3 = title.add_run(f"TAHUN {data.get('periode') or '2026/2027'}")
+        r3.bold = True
+        r3.font.size = Pt(11)
+
+        info_table = doc.add_table(rows=5, cols=2)
+        info_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        info_rows = [
+            ("Nama Peserta Didik", f": {data['nama_peserta']} (NIS: {data['nis']})"),
+            ("Tempat PKL", f": {data['tempat_pkl']}"),
+            ("Nama Pembimbing IDUKA", f": {data['nama_pembimbing_iduka']}"),
+            ("Nama Guru Pembimbing", f": {data['nama_guru_pembimbing']}"),
+            ("Pekerjaan/Proyek", f": {data.get('project_title') or '-'}"),
+        ]
+        for idx, (lbl, val) in enumerate(info_rows):
+            c0, c1 = info_table.rows[idx].cells
+            c0.width = Cm(5.5)
+            c1.width = Cm(11.5)
+            p0 = c0.paragraphs[0]
+            p0.paragraph_format.space_after = Pt(2)
+            r_lbl = p0.add_run(lbl)
+            r_lbl.bold = True
+            r_lbl.font.size = Pt(10)
+            p1 = c1.paragraphs[0]
+            p1.paragraph_format.space_after = Pt(2)
+            r_val = p1.add_run(val)
+            r_val.font.size = Pt(10)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+
+        table = doc.add_table(rows=1, cols=4)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        headers = ["No", "Tujuan Pembelajaran / Indikator", "Ketercapaian\nYa/Tidak", "Nilai"]
+        widths = [Cm(1.2), Cm(10.5), Cm(2.8), Cm(2.5)]
+        for i, h_text in enumerate(headers):
+            cell = table.rows[0].cells[i]
+            cell.width = widths[i]
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER if i != 1 else WD_ALIGN_PARAGRAPH.LEFT
+            run = p.add_run(h_text)
+            run.bold = True
+            run.font.size = Pt(9.5)
+
+        for tp in data["items"]:
+            row_tp = table.add_row().cells
+            row_tp[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r_no = row_tp[0].paragraphs[0].add_run(str(tp["code"]))
+            r_no.bold = True
+            r_no.font.size = Pt(9.5)
+
+            r_title = row_tp[1].paragraphs[0].add_run(tp["title"])
+            r_title.bold = True
+            r_title.font.size = Pt(9.5)
+
+            subs = tp.get("sub_items") or []
+            if not subs:
+                row_tp[2].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                row_tp[2].paragraphs[0].add_run(tp.get("ketercapaian") or "-").font.size = Pt(9.5)
+                row_tp[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                row_tp[3].paragraphs[0].add_run(str(tp["score"]) if tp.get("score") is not None else "-").font.size = Pt(9.5)
+            else:
+                for sub in subs:
+                    r_sub = table.add_row().cells
+                    r_sub[1].paragraphs[0].add_run(f"{sub['code']}. {sub['title']}").font.size = Pt(9)
+                    r_sub[2].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    r_sub[2].paragraphs[0].add_run(sub.get("ketercapaian") or "-").font.size = Pt(9)
+                    r_sub[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    r_sub[3].paragraphs[0].add_run(str(sub["score"]) if sub.get("score") is not None else "-").font.size = Pt(9)
+
+            row_skor = table.add_row().cells
+            r_sk_lbl = row_skor[1].paragraphs[0].add_run("SKOR")
+            r_sk_lbl.bold = True
+            r_sk_lbl.font.size = Pt(9)
+            row_skor[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r_sk_val = row_skor[3].paragraphs[0].add_run(str(tp["score"]) if tp.get("score") is not None else "-")
+            r_sk_val.bold = True
+            r_sk_val.font.size = Pt(9.5)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(6)
+        att = data["attendance_summary"]
+        att_table = doc.add_table(rows=4, cols=2)
+        att_table.style = "Table Grid"
+        att_table.rows[0].cells[0].merge(att_table.rows[0].cells[1])
+        r_ah = att_table.rows[0].cells[0].paragraphs[0].add_run("Kehadiran")
+        r_ah.bold = True
+        r_ah.font.size = Pt(9.5)
+        for i, (lbl, cnt) in enumerate(
+            [("Sakit", att["sakit"]), ("Izin", att["izin"]), ("Tanpa Keterangan", att["alpa"])],
+            start=1,
+        ):
+            att_table.rows[i].cells[0].paragraphs[0].add_run(lbl).font.size = Pt(9)
+            att_table.rows[i].cells[1].paragraphs[0].add_run(f": {cnt} Hari").font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(8)
+        sign_table = doc.add_table(rows=1, cols=2)
+        sign_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        p_left = sign_table.rows[0].cells[0].paragraphs[0]
+        p_left.add_run(f"\nGuru Pembimbing,\n\n\n\n{data['nama_guru_pembimbing']}").font.size = Pt(9.5)
+        p_right = sign_table.rows[0].cells[1].paragraphs[0]
+        p_right.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        p_right.add_run(
+            f"Palembang, .................... {datetime.now().year}\nPembimbing IDUKA,\n\n\n\n{data['nama_pembimbing_iduka']}"
+        ).font.size = Pt(9.5)
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        buf.seek(0)
+        return buf
+
+    def export_rapor_pkl_docx(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> io.BytesIO:
+        from docx import Document
+        from docx.shared import Pt, Cm
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT
+
+        data = self.get_grades(db, id_registration, payload)
+        doc = Document()
+        for section in doc.sections:
+            section.top_margin = Cm(1.5)
+            section.bottom_margin = Cm(1.5)
+            section.left_margin = Cm(1.8)
+            section.right_margin = Cm(1.8)
+
+        title = doc.add_paragraph()
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r1 = title.add_run("SMK XAVERIUS PALEMBANG\n")
+        r1.bold = True
+        r1.font.size = Pt(12)
+        r2 = title.add_run(f"TAHUN PELAJARAN {data.get('periode') or '2026/2027'}")
+        r2.bold = True
+        r2.font.size = Pt(11)
+
+        info_table = doc.add_table(rows=8, cols=2)
+        info_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        info_rows = [
+            ("Nama Peserta Didik", f": {data['nama_peserta']}"),
+            ("NIS / NISN", f": {data.get('nisn') or data['nis']}"),
+            ("Kelas", f": {data.get('kelas') or '-'}"),
+            ("Program / Konsentrasi Keahlian", f": {data.get('major_name') or '-'}"),
+            ("Tempat PKL", f": {data['tempat_pkl']}"),
+            ("Tanggal PKL", f": Mulai : {data.get('start_date') or '-'}   Selesai : {data.get('end_date') or '-'}"),
+            ("Nama Pembimbing IDUKA", f": {data['nama_pembimbing_iduka']}"),
+            ("Nama Guru Pembimbing", f": {data['nama_guru_pembimbing']}"),
+        ]
+        for idx, (lbl, val) in enumerate(info_rows):
+            c0, c1 = info_table.rows[idx].cells
+            c0.width = Cm(5.8)
+            c1.width = Cm(11.2)
+            p0 = c0.paragraphs[0]
+            p0.paragraph_format.space_after = Pt(1.5)
+            p0.add_run(lbl).font.size = Pt(9.5)
+            p1 = c1.paragraphs[0]
+            p1.paragraph_format.space_after = Pt(1.5)
+            p1.add_run(val).font.size = Pt(9.5)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+
+        table = doc.add_table(rows=1, cols=3)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        headers = ["TUJUAN PEMBELAJARAN", "SKOR", "DESKRIPSI"]
+        widths = [Cm(5.8), Cm(1.8), Cm(9.4)]
+        for i, h_text in enumerate(headers):
+            cell = table.rows[0].cells[i]
+            cell.width = widths[i]
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r = p.add_run(h_text)
+            r.bold = True
+            r.font.size = Pt(9.5)
+
+        for tp in data["items"]:
+            row = table.add_row().cells
+            row[0].width = widths[0]
+            row[1].width = widths[1]
+            row[2].width = widths[2]
+            row[0].paragraphs[0].add_run(tp["title"]).font.size = Pt(9)
+            p_sc = row[1].paragraphs[0]
+            p_sc.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r_sc = p_sc.add_run(str(tp["score"]) if tp.get("score") is not None else "-")
+            r_sc.bold = True
+            r_sc.font.size = Pt(9.5)
+            row[2].paragraphs[0].add_run(tp.get("description") or "-").font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+        cat_table = doc.add_table(rows=1, cols=1)
+        cat_table.style = "Table Grid"
+        cat_cell = cat_table.rows[0].cells[0]
+        p_cat = cat_cell.paragraphs[0]
+        r_cl = p_cat.add_run("Catatan:\n")
+        r_cl.bold = True
+        r_cl.font.size = Pt(9.5)
+        default_note = f"Siswa telah mengikuti kegiatan PKL bidang {data.get('major_name') or 'keahlian'} sesuai bidang usaha tempat praktik kerja lapangan."
+        p_cat.add_run(data.get("notes") or default_note).font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+        att = data["attendance_summary"]
+        att_table = doc.add_table(rows=4, cols=2)
+        att_table.style = "Table Grid"
+        att_table.rows[0].cells[0].merge(att_table.rows[0].cells[1])
+        r_ah = att_table.rows[0].cells[0].paragraphs[0].add_run("Kehadiran")
+        r_ah.bold = True
+        r_ah.font.size = Pt(9.5)
+        for i, (lbl, cnt) in enumerate(
+            [("Sakit", att["sakit"]), ("Izin", att["izin"]), ("Tanpa Keterangan", att["alpa"])],
+            start=1,
+        ):
+            att_table.rows[i].cells[0].paragraphs[0].add_run(lbl).font.size = Pt(9)
+            att_table.rows[i].cells[1].paragraphs[0].add_run(f": {cnt or '-'} Hari").font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(8)
+        kepsek = data.get("kepala_sekolah") or {}
+        sign_table = doc.add_table(rows=1, cols=2)
+        sign_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        p_left = sign_table.rows[0].cells[0].paragraphs[0]
+        p_left.add_run(
+            f"\nKepala Sekolah,\n\n\n\n{kepsek.get('name') or '-'}\nNIY. {kepsek.get('niy') or '-'}"
+        ).font.size = Pt(9.5)
+        p_right = sign_table.rows[0].cells[1].paragraphs[0]
+        p_right.add_run(
+            f"Palembang, .................... {datetime.now().year}\nPembimbing Dunia Kerja,\n\n\n\n{data['nama_pembimbing_iduka']}"
+        ).font.size = Pt(9.5)
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        buf.seek(0)
+        return buf
 
     def update_logbook_description(
         self,
@@ -1298,7 +2197,7 @@ class InternshipSupervisorService:
         db: Session,
         student: StudentModel,
         face_image_base64: str,
-        liveness_image_base64: str,
+        liveness_image_base64: Optional[str] = None,
         liveness_challenge: Optional[str] = "TOLEH_KIRI",
     ) -> float:
         from domains.uploadFile.upload_file_model import UploadFileModel
@@ -1334,21 +2233,24 @@ class InternshipSupervisorService:
         liveness_path = None
         try:
             tmp_path = _write_b64_tmp(face_image_base64)
-            liveness_path = _write_b64_tmp(liveness_image_base64)
+            has_liveness = bool(liveness_image_base64 and liveness_image_base64 != face_image_base64)
+            if has_liveness and liveness_image_base64:
+                liveness_path = _write_b64_tmp(liveness_image_base64)
 
             att_svc = AttendanceService()
             att_svc._warmup_deepface_safe()
             from deepface import DeepFace
 
             att_svc._resize_image_for_inference(tmp_path)
-            att_svc._resize_image_for_inference(liveness_path)
-
             main_det = att_svc._extract_main_face_with_spoof(DeepFace, tmp_path)
-            live_det = att_svc._extract_main_face_with_spoof(DeepFace, liveness_path)
             att_svc._validate_face_distance_and_spoof(tmp_path, main_det, check_spoof=True)
-            att_svc._verify_active_liveness(
-                DeepFace, tmp_path, main_det, liveness_path, live_det, challenge=liveness_challenge
-            )
+
+            if liveness_path:
+                att_svc._resize_image_for_inference(liveness_path)
+                live_det = att_svc._extract_main_face_with_spoof(DeepFace, liveness_path)
+                att_svc._verify_active_liveness(
+                    DeepFace, tmp_path, main_det, liveness_path, live_det, challenge=liveness_challenge
+                )
 
             verify_res = DeepFace.verify(
                 img1_path=ref_path,
@@ -1486,3 +2388,764 @@ class InternshipSupervisorService:
 
         db.commit()
         return self.get_logbook_list(db, data.id_registration, payload)
+
+    # ─── Penilaian PKL (TP & Sub-TP) ────────────────────────────────────────────
+
+    _DEFAULT_GRADE_TP_ITEMS = [
+        {
+            "id": "tp-1",
+            "code": "1",
+            "title": "Menerapkan soft skills yang dibutuhkan dalam dunia kerja (tempat PKL)",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-1-1",
+                    "code": "1.1",
+                    "title": "Menunjukkan integritas (antara lain jujur, disiplin, komitmen dan tanggung jawab)",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-1-2",
+                    "code": "1.2",
+                    "title": "Memiliki etos kerja",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-1-3",
+                    "code": "1.3",
+                    "title": "Menunjukkan kemandirian, Menunjukkan Kerjasama",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-1-4",
+                    "code": "1.4",
+                    "title": "Menunjukkan kepedulian sosial dan lingkungan",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+        {
+            "id": "tp-2",
+            "code": "2",
+            "title": "Menerapkan norma, POS dan K3LH yang ada pada dunia kerja (tempat PKL)",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-2-1",
+                    "code": "2.1",
+                    "title": "Menggunakan APD dengan tertib dan benar",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-2-2",
+                    "code": "2.2",
+                    "title": "Melaksanakan pekerjaan sesuai POS",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+        {
+            "id": "tp-3",
+            "code": "3",
+            "title": "Menerapkan kompetensi teknis pada pekerjaan sesuai POS",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-3-1",
+                    "code": "3.1",
+                    "title": "(disesuaikan dengan alur tujuan pembelajaran)",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+        {
+            "id": "tp-4",
+            "code": "4",
+            "title": "Memahami alur bisnis dunia kerja tempat PKL dan wawasan",
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": [
+                {
+                    "id": "tp-4-1",
+                    "code": "4.1",
+                    "title": "Menganalisis peluang wirausaha pada lingkungan kerja",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-4-2",
+                    "code": "4.2",
+                    "title": "Menerapkan kemandirian dalam mengambil inisiatif dan mengembangkan keterampilan",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+                {
+                    "id": "tp-4-3",
+                    "code": "4.3",
+                    "title": "Memahami pasar potensial, tren industry dan kebutuhan pelanggan",
+                    "ketercapaian": "",
+                    "score": None,
+                },
+            ],
+        },
+    ]
+
+    @staticmethod
+    def _format_tp_phrase(title: str) -> str:
+        cleaned = (title or "").strip().rstrip(".")
+        if not cleaned:
+            return "tujuan pembelajaran"
+        if len(cleaned) > 1 and cleaned[0].isupper() and cleaned[1].islower():
+            return cleaned[0].lower() + cleaned[1:]
+        return cleaned
+
+    def _build_tp_description(self, title: str, score: Optional[float]) -> str:
+        if score is None:
+            return ""
+        tp_text = self._format_tp_phrase(title)
+        if score > 90:
+            return f"Siswa mampu {tp_text} dengan sangat baik."
+        if score >= 81:
+            return f"Siswa mampu {tp_text} dengan baik."
+        if score >= 75:
+            return f"Siswa mampu {tp_text} dengan cukup baik."
+        return f"Siswa kurang baik dalam {tp_text} sesuai target industri."
+
+    def _compute_node_recursive(self, node: Dict[str, Any], code: str) -> Dict[str, Any]:
+        children_in = node.get("sub_items") or []
+        children_out: List[Dict[str, Any]] = []
+        child_scores: List[float] = []
+
+        for c_idx, child in enumerate(children_in, start=1):
+            c_out = self._compute_node_recursive(child, f"{code}.{c_idx}")
+            children_out.append(c_out)
+            if c_out.get("score") is not None:
+                child_scores.append(float(c_out["score"]))
+
+        if children_out:
+            node_score = round(sum(child_scores) / len(child_scores), 2) if child_scores else None
+        else:
+            raw_sc = node.get("score")
+            node_score = round(float(raw_sc), 2) if (raw_sc is not None and raw_sc != "") else None
+
+        ketercapaian_val = ("Ya" if node_score >= 75 else "Tidak") if node_score is not None else ""
+
+        return {
+            "id": str(node.get("id") or f"tp-{code.replace('.', '-')}"),
+            "code": code,
+            "title": str(node.get("title") or "").strip(),
+            "ketercapaian": ketercapaian_val,
+            "score": node_score,
+            "sub_items": children_out,
+        }
+
+    def _compute_grade_items(self, raw_items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        computed_items: List[Dict[str, Any]] = []
+        tp_scores: List[float] = []
+
+        for idx, tp in enumerate(raw_items, start=1):
+            tp_out = self._compute_node_recursive(tp, str(idx))
+            tp_score = tp_out.get("score")
+            if tp_score is not None:
+                tp_scores.append(float(tp_score))
+            tp_out["description"] = self._build_tp_description(tp_out["title"], tp_score)
+            computed_items.append(tp_out)
+
+        final_score = round(sum(tp_scores) / len(tp_scores), 2) if tp_scores else None
+        return {
+            "items": computed_items,
+            "final_score": final_score,
+        }
+
+    def _normalize_node_recursive(self, node: Dict[str, Any], code: str) -> Dict[str, Any]:
+        subs = [
+            self._normalize_node_recursive(sub, f"{code}.{s_idx}")
+            for s_idx, sub in enumerate(node.get("sub_items") or [], start=1)
+        ]
+        return {
+            "id": str(node.get("id") or f"tp-{code.replace('.', '-')}"),
+            "code": code,
+            "title": str(node.get("title") or "").strip(),
+            "ketercapaian": "",
+            "score": None,
+            "sub_items": subs,
+        }
+
+    def _normalize_major_tp_items(self, raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            self._normalize_node_recursive(tp, str(idx))
+            for idx, tp in enumerate(raw_items, start=1)
+        ]
+
+    def get_major_tp(self, db: Session, id_major: str) -> Dict[str, Any]:
+        InternshipMajorTpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        major = (
+            db.query(MajorModel)
+            .filter(MajorModel.id_major == id_major, MajorModel.deleted_at.is_(None))
+            .first()
+        )
+        if not major:
+            raise ValueError("Data jurusan tidak ditemukan.")
+
+        rec = (
+            db.query(InternshipMajorTpModel)
+            .filter(InternshipMajorTpModel.id_major == id_major)
+            .first()
+        )
+        raw_items = json.loads(json.dumps(self._DEFAULT_GRADE_TP_ITEMS))
+        if rec and rec.items_json:
+            try:
+                parsed = json.loads(rec.items_json)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    raw_items = parsed
+            except Exception:
+                pass
+
+        return {
+            "id_major": major.id_major,
+            "major_name": major.name,
+            "items": self._normalize_major_tp_items(raw_items),
+            "updated_by": rec.updated_by if rec else "",
+        }
+
+    def save_major_tp(
+        self,
+        db: Session,
+        data: SaveInternshipMajorTpDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipMajorTpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        role = self._get_payload_role(payload)
+        if role != "kaprodi":
+            raise ValueError("Akses ditolak: Hanya role Kaprodi yang dapat menginput/mengubah TP PKL jurusan.")
+
+        major = (
+            db.query(MajorModel)
+            .filter(MajorModel.id_major == data.id_major, MajorModel.deleted_at.is_(None))
+            .first()
+        )
+        if not major:
+            raise ValueError("Data jurusan tidak ditemukan.")
+
+        serialized = [
+            tp.model_dump() if hasattr(tp, "model_dump") else tp.dict()
+            for tp in data.items
+        ]
+        normalized = self._normalize_major_tp_items(serialized)
+        editor = str(payload.get("full_name") or payload.get("username") or "Kaprodi")
+
+        rec = (
+            db.query(InternshipMajorTpModel)
+            .filter(InternshipMajorTpModel.id_major == data.id_major)
+            .first()
+        )
+        if rec:
+            rec.items_json = json.dumps(normalized, ensure_ascii=False)
+            rec.updated_by = editor
+        else:
+            db.add(
+                InternshipMajorTpModel(
+                    id_major=data.id_major,
+                    items_json=json.dumps(normalized, ensure_ascii=False),
+                    updated_by=editor,
+                )
+            )
+        db.commit()
+        return self.get_major_tp(db, data.id_major)
+
+    def _merge_node_recursive(
+        self,
+        tmpl_node: Dict[str, Any],
+        saved_by_id: Dict[str, Dict[str, Any]],
+        saved_by_code: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        match = saved_by_id.get(str(tmpl_node.get("id"))) or saved_by_code.get(str(tmpl_node.get("code"))) or {}
+        child_tmpls = tmpl_node.get("sub_items") or []
+        saved_children = match.get("sub_items") or []
+        c_by_id = {str(c.get("id")): c for c in saved_children if c.get("id")}
+        c_by_code = {str(c.get("code")): c for c in saved_children if c.get("code")}
+
+        children_out = [
+            self._merge_node_recursive(c, c_by_id, c_by_code)
+            for c in child_tmpls
+        ]
+        return {
+            "id": tmpl_node["id"],
+            "code": tmpl_node["code"],
+            "title": tmpl_node["title"],
+            "ketercapaian": match.get("ketercapaian") or "",
+            "score": match.get("score") if not children_out else None,
+            "sub_items": children_out,
+        }
+
+    def _merge_major_tp_with_saved_grades(
+        self,
+        major_items: List[Dict[str, Any]],
+        saved_items: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        saved_tp_by_id = {str(t.get("id")): t for t in saved_items if t.get("id")}
+        saved_tp_by_code = {str(t.get("code")): t for t in saved_items if t.get("code")}
+        return [
+            self._merge_node_recursive(tp, saved_tp_by_id, saved_tp_by_code)
+            for tp in major_items
+        ]
+
+    def get_grades(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        InternshipGradeModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        InternshipMajorTpModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        reg_info = self.serialize_registration(db, reg)
+        grade_rec = (
+            db.query(InternshipGradeModel)
+            .filter(InternshipGradeModel.id_registration == id_registration)
+            .first()
+        )
+
+        # Resolve student's major from their class
+        student_cls = (
+            db.query(ClassModel)
+            .join(class_student_association, ClassModel.id == class_student_association.c.id_class)
+            .filter(
+                class_student_association.c.id_student == reg.id_student,
+                ClassModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        major_obj = (
+            db.query(MajorModel)
+            .filter(MajorModel.id_major == student_cls.id_major, MajorModel.deleted_at.is_(None))
+            .first()
+            if (student_cls and student_cls.id_major)
+            else None
+        )
+        major_tp_rec = (
+            db.query(InternshipMajorTpModel)
+            .filter(InternshipMajorTpModel.id_major == major_obj.id_major)
+            .first()
+            if major_obj
+            else None
+        )
+
+        template_items = json.loads(json.dumps(self._DEFAULT_GRADE_TP_ITEMS))
+        if major_tp_rec and major_tp_rec.items_json:
+            try:
+                parsed_major = json.loads(major_tp_rec.items_json)
+                if isinstance(parsed_major, list) and len(parsed_major) > 0:
+                    template_items = self._normalize_major_tp_items(parsed_major)
+            except Exception:
+                pass
+
+        saved_items: List[Dict[str, Any]] = []
+        if grade_rec and grade_rec.items_json:
+            try:
+                parsed_saved = json.loads(grade_rec.items_json)
+                if isinstance(parsed_saved, list):
+                    saved_items = parsed_saved
+            except Exception:
+                pass
+
+        raw_items = self._merge_major_tp_with_saved_grades(template_items, saved_items)
+        computed = self._compute_grade_items(raw_items)
+
+        att_rows = (
+            db.query(InternshipAttendanceModel)
+            .filter(InternshipAttendanceModel.id_registration == id_registration)
+            .all()
+        )
+        sakit_count = sum(1 for r in att_rows if (r.status or "").upper() == "SAKIT")
+        izin_count = sum(1 for r in att_rows if (r.status or "").upper() == "IZIN")
+        alpa_count = sum(1 for r in att_rows if (r.status or "").upper() == "ALPA")
+
+        from domains.employee.employee_model import EmployeeModel
+        from domains.users.user_model import UserModel
+        from domains.auth.role_model import RoleModel
+        kepsek_emp = (
+            db.query(EmployeeModel)
+            .join(UserModel, EmployeeModel.user_id == UserModel.id)
+            .join(UserModel.roles)
+            .filter(RoleModel.name.ilike("%kepala%sekolah%"), EmployeeModel.deleted_at.is_(None))
+            .first()
+        )
+        kepsek_name = (
+            (getattr(kepsek_emp, "formatted_name", None) or f"{kepsek_emp.first_name} {kepsek_emp.last_name or ''}".strip())
+            if kepsek_emp
+            else "-"
+        )
+        kepsek_niy = getattr(kepsek_emp, "niy", None) or "-" if kepsek_emp else "-"
+
+        sup_info = reg_info.get("supervisor") or {}
+        return {
+            "id_registration": reg.id,
+            "nama_peserta": reg_info["student"]["name"] if reg_info.get("student") else "-",
+            "nis": reg_info["student"]["nis"] if reg_info.get("student") else "-",
+            "nisn": reg_info["student"].get("nisn") if reg_info.get("student") else "-",
+            "kelas": reg_info["student"]["class_name"] if reg_info.get("student") else "-",
+            "major_name": major_obj.name if major_obj else "-",
+            "periode": reg_info.get("periode") or "-",
+            "start_date": reg_info.get("start_date") or "",
+            "end_date": reg_info.get("end_date") or "",
+            "tempat_pkl": sup_info.get("nama_iduka") or "-",
+            "nama_pembimbing_iduka": reg_info.get("pembimbing_iduka") or "-",
+            "nama_guru_pembimbing": reg_info.get("guru_pembimbing_name") or "-",
+            "kepala_sekolah": {
+                "name": kepsek_name,
+                "niy": kepsek_niy,
+            },
+            "project_title": grade_rec.project_title if grade_rec else "",
+            "notes": grade_rec.notes if grade_rec else "",
+            "items": computed["items"],
+            "final_score": computed["final_score"],
+            "attendance_summary": {
+                "sakit": sakit_count,
+                "izin": izin_count,
+                "alpa": alpa_count,
+            },
+            "updated_by": grade_rec.updated_by if grade_rec else "",
+        }
+
+    def save_grades(
+        self,
+        db: Session,
+        data: SaveInternshipGradesDTO,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        InternshipGradeModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        role = self._get_payload_role(payload)
+        if role in ("siswa", "student"):
+            raise ValueError("Siswa tidak dapat mengubah nilai PKL. Hanya Pembimbing PKL / Pembimbing IDUKA yang dapat menginput nilai.")
+
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == data.id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+
+        serialized_items = []
+        for tp in data.items:
+            tp_dict = tp.model_dump() if hasattr(tp, "model_dump") else tp.dict()
+            for sub in tp_dict.get("sub_items") or []:
+                sc = sub.get("score")
+                if sc is not None and (sc < 0 or sc > 100):
+                    raise ValueError(f"Nilai untuk '{sub.get('title')}' harus antara 0 sampai 100.")
+            sc_tp = tp_dict.get("score")
+            if sc_tp is not None and (sc_tp < 0 or sc_tp > 100):
+                raise ValueError(f"Nilai untuk '{tp_dict.get('title')}' harus antara 0 sampai 100.")
+            serialized_items.append(tp_dict)
+
+        computed = self._compute_grade_items(serialized_items)
+        editor = str(payload.get("full_name") or payload.get("username") or "Pembimbing")
+
+        rec = (
+            db.query(InternshipGradeModel)
+            .filter(InternshipGradeModel.id_registration == data.id_registration)
+            .first()
+        )
+        if rec:
+            rec.project_title = (data.project_title or "").strip() or None
+            rec.notes = (data.notes or "").strip() or None
+            rec.items_json = json.dumps(computed["items"], ensure_ascii=False)
+            rec.updated_by = editor
+        else:
+            db.add(
+                InternshipGradeModel(
+                    id_registration=data.id_registration,
+                    project_title=(data.project_title or "").strip() or None,
+                    notes=(data.notes or "").strip() or None,
+                    items_json=json.dumps(computed["items"], ensure_ascii=False),
+                    updated_by=editor,
+                )
+            )
+        db.commit()
+        return self.get_grades(db, data.id_registration, payload)
+
+    def export_grades_docx(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> io.BytesIO:
+        from docx import Document
+        from docx.shared import Pt, Cm
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT
+
+        data = self.get_grades(db, id_registration, payload)
+        doc = Document()
+        for section in doc.sections:
+            section.top_margin = Cm(1.5)
+            section.bottom_margin = Cm(1.5)
+            section.left_margin = Cm(1.8)
+            section.right_margin = Cm(1.8)
+
+        title = doc.add_paragraph()
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r1 = title.add_run("DAFTAR NILAI MURID MATA PELAJARAN PKL\n")
+        r1.bold = True
+        r1.font.size = Pt(12)
+        r2 = title.add_run("SMK XAVERIUS PALEMBANG\n")
+        r2.bold = True
+        r2.font.size = Pt(12)
+        r3 = title.add_run(f"TAHUN {data.get('periode') or '2026/2027'}")
+        r3.bold = True
+        r3.font.size = Pt(11)
+
+        info_table = doc.add_table(rows=5, cols=2)
+        info_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        info_rows = [
+            ("Nama Peserta Didik", f": {data['nama_peserta']} (NIS: {data['nis']})"),
+            ("Tempat PKL", f": {data['tempat_pkl']}"),
+            ("Nama Pembimbing IDUKA", f": {data['nama_pembimbing_iduka']}"),
+            ("Nama Guru Pembimbing", f": {data['nama_guru_pembimbing']}"),
+            ("Pekerjaan/Proyek", f": {data.get('project_title') or '-'}"),
+        ]
+        for idx, (lbl, val) in enumerate(info_rows):
+            c0, c1 = info_table.rows[idx].cells
+            c0.width = Cm(5.5)
+            c1.width = Cm(11.5)
+            p0 = c0.paragraphs[0]
+            p0.paragraph_format.space_after = Pt(2)
+            r_lbl = p0.add_run(lbl)
+            r_lbl.bold = True
+            r_lbl.font.size = Pt(10)
+            p1 = c1.paragraphs[0]
+            p1.paragraph_format.space_after = Pt(2)
+            r_val = p1.add_run(val)
+            r_val.font.size = Pt(10)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+
+        table = doc.add_table(rows=1, cols=4)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        headers = ["No", "Tujuan Pembelajaran / Indikator", "Ketercapaian\nYa/Tidak", "Nilai"]
+        widths = [Cm(1.2), Cm(10.5), Cm(2.8), Cm(2.5)]
+        for i, h_text in enumerate(headers):
+            cell = table.rows[0].cells[i]
+            cell.width = widths[i]
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER if i != 1 else WD_ALIGN_PARAGRAPH.LEFT
+            run = p.add_run(h_text)
+            run.bold = True
+            run.font.size = Pt(9.5)
+
+        for tp in data["items"]:
+            row_tp = table.add_row().cells
+            row_tp[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r_no = row_tp[0].paragraphs[0].add_run(str(tp["code"]))
+            r_no.bold = True
+            r_no.font.size = Pt(9.5)
+
+            r_title = row_tp[1].paragraphs[0].add_run(tp["title"])
+            r_title.bold = True
+            r_title.font.size = Pt(9.5)
+
+            subs = tp.get("sub_items") or []
+            if not subs:
+                row_tp[2].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                row_tp[2].paragraphs[0].add_run(tp.get("ketercapaian") or "-").font.size = Pt(9.5)
+                row_tp[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                row_tp[3].paragraphs[0].add_run(str(tp["score"]) if tp.get("score") is not None else "-").font.size = Pt(9.5)
+            else:
+                for sub in subs:
+                    r_sub = table.add_row().cells
+                    r_sub[1].paragraphs[0].add_run(f"{sub['code']}. {sub['title']}").font.size = Pt(9)
+                    r_sub[2].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    r_sub[2].paragraphs[0].add_run(sub.get("ketercapaian") or "-").font.size = Pt(9)
+                    r_sub[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    r_sub[3].paragraphs[0].add_run(str(sub["score"]) if sub.get("score") is not None else "-").font.size = Pt(9)
+
+            row_skor = table.add_row().cells
+            r_sk_lbl = row_skor[1].paragraphs[0].add_run("SKOR")
+            r_sk_lbl.bold = True
+            r_sk_lbl.font.size = Pt(9)
+            row_skor[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r_sk_val = row_skor[3].paragraphs[0].add_run(str(tp["score"]) if tp.get("score") is not None else "-")
+            r_sk_val.bold = True
+            r_sk_val.font.size = Pt(9.5)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(6)
+        att = data["attendance_summary"]
+        att_table = doc.add_table(rows=4, cols=2)
+        att_table.style = "Table Grid"
+        att_table.rows[0].cells[0].merge(att_table.rows[0].cells[1])
+        r_ah = att_table.rows[0].cells[0].paragraphs[0].add_run("Kehadiran")
+        r_ah.bold = True
+        r_ah.font.size = Pt(9.5)
+        for i, (lbl, cnt) in enumerate(
+            [("Sakit", att["sakit"]), ("Izin", att["izin"]), ("Tanpa Keterangan", att["alpa"])],
+            start=1,
+        ):
+            att_table.rows[i].cells[0].paragraphs[0].add_run(lbl).font.size = Pt(9)
+            att_table.rows[i].cells[1].paragraphs[0].add_run(f": {cnt} Hari").font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(8)
+        sign_table = doc.add_table(rows=1, cols=2)
+        sign_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        p_left = sign_table.rows[0].cells[0].paragraphs[0]
+        p_left.add_run(f"\nGuru Pembimbing,\n\n\n\n{data['nama_guru_pembimbing']}").font.size = Pt(9.5)
+        p_right = sign_table.rows[0].cells[1].paragraphs[0]
+        p_right.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        p_right.add_run(
+            f"Palembang, .................... {datetime.now().year}\nPembimbing IDUKA,\n\n\n\n{data['nama_pembimbing_iduka']}"
+        ).font.size = Pt(9.5)
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        buf.seek(0)
+        return buf
+
+    def export_rapor_pkl_docx(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> io.BytesIO:
+        from docx import Document
+        from docx.shared import Pt, Cm
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT
+
+        data = self.get_grades(db, id_registration, payload)
+        doc = Document()
+        for section in doc.sections:
+            section.top_margin = Cm(1.5)
+            section.bottom_margin = Cm(1.5)
+            section.left_margin = Cm(1.8)
+            section.right_margin = Cm(1.8)
+
+        title = doc.add_paragraph()
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r1 = title.add_run("SMK XAVERIUS PALEMBANG\n")
+        r1.bold = True
+        r1.font.size = Pt(12)
+        r2 = title.add_run(f"TAHUN PELAJARAN {data.get('periode') or '2026/2027'}")
+        r2.bold = True
+        r2.font.size = Pt(11)
+
+        info_table = doc.add_table(rows=8, cols=2)
+        info_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        info_rows = [
+            ("Nama Peserta Didik", f": {data['nama_peserta']}"),
+            ("NIS / NISN", f": {data.get('nisn') or data['nis']}"),
+            ("Kelas", f": {data.get('kelas') or '-'}"),
+            ("Program / Konsentrasi Keahlian", f": {data.get('major_name') or '-'}"),
+            ("Tempat PKL", f": {data['tempat_pkl']}"),
+            ("Tanggal PKL", f": Mulai : {data.get('start_date') or '-'}   Selesai : {data.get('end_date') or '-'}"),
+            ("Nama Pembimbing IDUKA", f": {data['nama_pembimbing_iduka']}"),
+            ("Nama Guru Pembimbing", f": {data['nama_guru_pembimbing']}"),
+        ]
+        for idx, (lbl, val) in enumerate(info_rows):
+            c0, c1 = info_table.rows[idx].cells
+            c0.width = Cm(5.8)
+            c1.width = Cm(11.2)
+            p0 = c0.paragraphs[0]
+            p0.paragraph_format.space_after = Pt(1.5)
+            p0.add_run(lbl).font.size = Pt(9.5)
+            p1 = c1.paragraphs[0]
+            p1.paragraph_format.space_after = Pt(1.5)
+            p1.add_run(val).font.size = Pt(9.5)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+
+        table = doc.add_table(rows=1, cols=3)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        headers = ["TUJUAN PEMBELAJARAN", "SKOR", "DESKRIPSI"]
+        widths = [Cm(5.8), Cm(1.8), Cm(9.4)]
+        for i, h_text in enumerate(headers):
+            cell = table.rows[0].cells[i]
+            cell.width = widths[i]
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r = p.add_run(h_text)
+            r.bold = True
+            r.font.size = Pt(9.5)
+
+        for tp in data["items"]:
+            row = table.add_row().cells
+            row[0].width = widths[0]
+            row[1].width = widths[1]
+            row[2].width = widths[2]
+            row[0].paragraphs[0].add_run(tp["title"]).font.size = Pt(9)
+            p_sc = row[1].paragraphs[0]
+            p_sc.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r_sc = p_sc.add_run(str(tp["score"]) if tp.get("score") is not None else "-")
+            r_sc.bold = True
+            r_sc.font.size = Pt(9.5)
+            row[2].paragraphs[0].add_run(tp.get("description") or "-").font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+        cat_table = doc.add_table(rows=1, cols=1)
+        cat_table.style = "Table Grid"
+        cat_cell = cat_table.rows[0].cells[0]
+        p_cat = cat_cell.paragraphs[0]
+        r_cl = p_cat.add_run("Catatan:\n")
+        r_cl.bold = True
+        r_cl.font.size = Pt(9.5)
+        default_note = f"Siswa telah mengikuti kegiatan PKL bidang {data.get('major_name') or 'keahlian'} sesuai bidang usaha tempat praktik kerja lapangan."
+        p_cat.add_run(data.get("notes") or default_note).font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+        att = data["attendance_summary"]
+        att_table = doc.add_table(rows=4, cols=2)
+        att_table.style = "Table Grid"
+        att_table.rows[0].cells[0].merge(att_table.rows[0].cells[1])
+        r_ah = att_table.rows[0].cells[0].paragraphs[0].add_run("Kehadiran")
+        r_ah.bold = True
+        r_ah.font.size = Pt(9.5)
+        for i, (lbl, cnt) in enumerate(
+            [("Sakit", att["sakit"]), ("Izin", att["izin"]), ("Tanpa Keterangan", att["alpa"])],
+            start=1,
+        ):
+            att_table.rows[i].cells[0].paragraphs[0].add_run(lbl).font.size = Pt(9)
+            att_table.rows[i].cells[1].paragraphs[0].add_run(f": {cnt or '-'} Hari").font.size = Pt(9)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(8)
+        kepsek = data.get("kepala_sekolah") or {}
+        sign_table = doc.add_table(rows=1, cols=2)
+        sign_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        p_left = sign_table.rows[0].cells[0].paragraphs[0]
+        p_left.add_run(
+            f"\nKepala Sekolah,\n\n\n\n{kepsek.get('name') or '-'}\nNIY. {kepsek.get('niy') or '-'}"
+        ).font.size = Pt(9.5)
+        p_right = sign_table.rows[0].cells[1].paragraphs[0]
+        p_right.add_run(
+            f"Palembang, .................... {datetime.now().year}\nPembimbing Dunia Kerja,\n\n\n\n{data['nama_pembimbing_iduka']}"
+        ).font.size = Pt(9.5)
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        buf.seek(0)
+        return buf

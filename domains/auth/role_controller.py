@@ -29,6 +29,11 @@ def _sync_pkl_roles(db: Session) -> None:
         db.add(RoleModel(id=str(uuid.uuid4()), name="pembimbing_konseling"))
         changed = True
 
+    kaprodi_role = db.query(RoleModel).filter(RoleModel.name == "kaprodi").first()
+    if not kaprodi_role:
+        db.add(RoleModel(id=str(uuid.uuid4()), name="kaprodi"))
+        changed = True
+
     if changed:
         db.commit()
 

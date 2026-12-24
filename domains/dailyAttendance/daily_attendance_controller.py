@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import Depends, status, Query
+from fastapi import Depends, status, Query, Response
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController
@@ -641,6 +641,60 @@ class DailyAttendanceController(
             try:
                 data = _daily_service.update_leave_letter(db, id_leave_letter, payload, user_payload)
                 return cls.handle_success(data=data, message="Surat izin berhasil diperbarui oleh Guru Piket.")
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/export-monthly-docx",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+        )
+        def export_monthly_docx(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            year: int = Query(...),
+            month: int = Query(...),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                doc_bytes, filename = _daily_service.export_monthly_ledger_docx(
+                    db, id_school_information, id_class, year, month, user_payload
+                )
+                return Response(
+                    content=doc_bytes,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/export-daily-cards-docx",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(DAILY_ATTENDANCE_VIEW_ROLES))],
+        )
+        def export_daily_cards_docx(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            semester: str = Query("ALL"),
+            month_key: Optional[str] = Query(None),
+            user_payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                doc_bytes, filename = _daily_service.export_daily_cards_docx(
+                    db, id_school_information, id_class, semester, month_key, user_payload
+                )
+                return Response(
+                    content=doc_bytes,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as error:

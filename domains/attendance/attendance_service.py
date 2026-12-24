@@ -1,3 +1,5 @@
+import html
+import io
 import json
 import calendar as py_calendar
 import re
@@ -2453,3 +2455,297 @@ class AttendanceService:
             "session_token": session_obj.session_token if session_obj.status == "DIBUKA" else None,
             "teaching_agenda": session_obj.teaching_agenda or "",
         }
+
+    @staticmethod
+    def _strip_agenda_html(raw: Optional[str]) -> str:
+        if not raw:
+            return "-"
+        txt = re.sub(r"<\s*br\s*/?>", "\n", raw, flags=re.IGNORECASE)
+        txt = re.sub(r"</\s*(p|div|li|h[1-6])\s*>", "\n", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"<[^>]+>", " ", txt)
+        txt = html.unescape(txt)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines()]
+        cleaned = "\n".join(ln for ln in lines if ln)
+        return cleaned or "-"
+
+    def export_teaching_agenda_docx(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        subject_name: str,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bytes, str]:
+        """Export Buku Agenda Mengajar Guru (Cover FM/03/02/03 + Tabel Agenda Pertemuan)."""
+        from docx import Document
+        from docx.shared import Inches, Pt
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from domains.major.major_model import MajorModel
+
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id == id_school_information)
+            .first()
+        )
+        cls_obj = db.query(ClassModel).filter(ClassModel.id == id_class).first()
+        class_name = cls_obj.name if cls_obj else "-"
+        periode = school_info.periode if school_info else "-"
+
+        teacher_name = "-"
+        if user_payload:
+            uid = user_payload.get("sub") or user_payload.get("user_id")
+            if uid:
+                emp = (
+                    db.query(EmployeeModel)
+                    .filter(EmployeeModel.user_id == uid, EmployeeModel.deleted_at.is_(None))
+                    .first()
+                )
+                if emp:
+                    teacher_name = f"{emp.first_name} {emp.last_name or ''}".strip()
+            if teacher_name == "-":
+                teacher_name = user_payload.get("full_name") or user_payload.get("name") or "-"
+
+        majors = (
+            db.query(MajorModel)
+            .filter(MajorModel.deleted_at.is_(None))
+            .order_by(MajorModel.name.asc())
+            .all()
+        )
+        major_names = [m.name.upper() for m in majors if m.name] or [
+            "AKUNTANSI KEUANGAN LEMBAGA",
+            "OTOMATISASI TATA KELOLA PERKANTORAN",
+            "TEKNIK KOMPUTER DAN JARINGAN",
+        ]
+
+        sessions = (
+            db.query(AttendanceSessionModel)
+            .filter(
+                AttendanceSessionModel.id_school_information == id_school_information,
+                AttendanceSessionModel.id_class == id_class,
+                AttendanceSessionModel.subject_name == subject_name,
+            )
+            .order_by(AttendanceSessionModel.date.asc(), AttendanceSessionModel.jp.asc())
+            .all()
+        )
+
+        att_records = (
+            db.query(StudentAttendanceModel, StudentModel)
+            .join(StudentModel, StudentModel.id == StudentAttendanceModel.id_student)
+            .filter(
+                StudentAttendanceModel.id_school_information == id_school_information,
+                StudentAttendanceModel.id_class == id_class,
+                StudentAttendanceModel.subject_name == subject_name,
+            )
+            .order_by(StudentAttendanceModel.date.asc(), StudentModel.first_name.asc())
+            .all()
+        )
+
+        if teacher_name == "-" and att_records:
+            for att_rec, _ in att_records:
+                if att_rec.teacher_name:
+                    teacher_name = att_rec.teacher_name
+                    break
+
+        absent_by_key: Dict[Tuple[str, str], List[str]] = {}
+        recorded_keys: Set[Tuple[str, str]] = set()
+        for att_rec, st in att_records:
+            d_iso = att_rec.date.isoformat() if att_rec.date else ""
+            jp_key = str(att_rec.jp or "")
+            recorded_keys.add((d_iso, jp_key))
+            st_code = (att_rec.status or "HADIR").upper()
+            if st_code != "HADIR":
+                short_code = "S" if st_code == "SAKIT" else ("I" if st_code == "IZIN" else "A")
+                st_name = f"{st.first_name} {st.last_name or ''}".strip()
+                absent_by_key.setdefault((d_iso, jp_key), []).append(f"{st_name} ({short_code})")
+
+        agenda_rows: List[Dict[str, str]] = []
+        seen_keys: Set[Tuple[str, str]] = set()
+        months_id = [
+            "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+        ]
+
+        def _fmt_date_block(d_obj: date_type, jp_val: Optional[str]) -> str:
+            day_lbl = DAY_NAMES_ID[d_obj.weekday()]
+            d_txt = f"{day_lbl}, {d_obj.day} {months_id[d_obj.month]} {d_obj.year}"
+            if jp_val:
+                return f"{d_txt}\n({jp_val})"
+            return d_txt
+
+        for sess in sessions:
+            d_iso = sess.date.isoformat() if sess.date else ""
+            jp_key = str(sess.jp or "")
+            seen_keys.add((d_iso, jp_key))
+            abs_list = absent_by_key.get((d_iso, jp_key), [])
+            ket_txt = ", ".join(abs_list) if abs_list else ("Nihil" if (d_iso, jp_key) in recorded_keys else "Nihil")
+            agenda_rows.append({
+                "date_obj": sess.date,
+                "jp": jp_key,
+                "hari_tgl": _fmt_date_block(sess.date, sess.jp),
+                "uraian": self._strip_agenda_html(sess.teaching_agenda),
+                "ket": ket_txt,
+            })
+
+        for (d_iso, jp_key) in sorted(recorded_keys):
+            if (d_iso, jp_key) in seen_keys or not d_iso:
+                continue
+            d_obj = datetime.strptime(d_iso, "%Y-%m-%d").date()
+            abs_list = absent_by_key.get((d_iso, jp_key), [])
+            agenda_rows.append({
+                "date_obj": d_obj,
+                "jp": jp_key,
+                "hari_tgl": _fmt_date_block(d_obj, jp_key),
+                "uraian": "-",
+                "ket": ", ".join(abs_list) if abs_list else "Nihil",
+            })
+
+        agenda_rows.sort(key=lambda x: (x["date_obj"], x["jp"]))
+
+        doc = Document()
+        sec = doc.sections[0]
+        sec.page_width = Inches(8.27)
+        sec.page_height = Inches(11.69)
+        sec.top_margin = Inches(0.6)
+        sec.bottom_margin = Inches(0.6)
+        sec.left_margin = Inches(0.65)
+        sec.right_margin = Inches(0.65)
+
+        # ── HALAMAN 1: COVER BUKU AGENDA MENGAJAR (FM / 03 / 02 / 03) ──
+        code_tbl = doc.add_table(rows=1, cols=2)
+        code_tbl.alignment = WD_TABLE_ALIGNMENT.RIGHT
+        tblPr = code_tbl._tbl.tblPr
+        borders = OxmlElement("w:tblBorders")
+        for b_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            b = OxmlElement(f"w:{b_name}")
+            b.set(qn("w:val"), "none")
+            borders.append(b)
+        tblPr.append(borders)
+        code_cell = code_tbl.rows[0].cells[1]
+        tcBorders = OxmlElement("w:tcBorders")
+        for b_name in ("top", "left", "bottom", "right"):
+            b = OxmlElement(f"w:{b_name}")
+            b.set(qn("w:val"), "single")
+            b.set(qn("w:sz"), "8")
+            b.set(qn("w:color"), "000000")
+            tcBorders.append(b)
+        code_cell._tc.get_or_add_tcPr().append(tcBorders)
+        p_code = code_cell.paragraphs[0]
+        p_code.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_code = p_code.add_run("FM / 03 / 02 / 03")
+        r_code.bold = True
+        r_code.font.size = Pt(9.5)
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(18)
+        cover_tbl = doc.add_table(rows=1, cols=1)
+        cover_tbl.style = "Table Grid"
+        cover_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        c_box = cover_tbl.rows[0].cells[0]
+        c_box.width = Inches(6.9)
+        p_cov = c_box.paragraphs[0]
+        p_cov.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_cov.paragraph_format.space_before = Pt(36)
+        p_cov.paragraph_format.space_after = Pt(36)
+
+        r_c1 = p_cov.add_run(
+            f"BUKU AGENDA MENGAJAR\n"
+            f"SMK XAVERIUS PALEMBANG\n"
+            f"TAHUN DIKLAT {periode}\n\n\n\n"
+        )
+        r_c1.bold = True
+        r_c1.font.size = Pt(14)
+
+        r_c2 = p_cov.add_run("PROGRAM KEAHLIAN\n\n")
+        r_c2.bold = True
+        r_c2.font.size = Pt(11.5)
+
+        r_c3 = p_cov.add_run("\n".join(major_names) + "\n\n\n\n\n")
+        r_c3.bold = True
+        r_c3.font.size = Pt(10.5)
+
+        r_c4 = p_cov.add_run(f"NAMA GURU :\n\n{teacher_name}\n\n\n\n\n\n")
+        r_c4.bold = True
+        r_c4.font.size = Pt(11)
+
+        r_c5 = p_cov.add_run(
+            "SMK XAVERIUS PALEMBANG\n"
+            "Jl. Betawi Raya No. 1707 Telp. (0711) 824264 Kel. Lebong Gajah\n"
+            "Kec. Sematang Borang\n"
+            "P A L E M B A N G"
+        )
+        r_c5.bold = True
+        r_c5.font.size = Pt(10)
+
+        # ── HALAMAN 2+: TABEL AGENDA MENGAJAR ──
+        doc.add_page_break()
+        hdr_tbl = doc.add_table(rows=1, cols=2)
+        hdr_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tblPr2 = hdr_tbl._tbl.tblPr
+        borders2 = OxmlElement("w:tblBorders")
+        for b_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            b = OxmlElement(f"w:{b_name}")
+            b.set(qn("w:val"), "none")
+            borders2.append(b)
+        tblPr2.append(borders2)
+        p_subj = hdr_tbl.rows[0].cells[0].paragraphs[0]
+        p_subj.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_subj = p_subj.add_run(subject_name or "-")
+        r_subj.bold = True
+        r_subj.font.size = Pt(12)
+
+        p_cls = hdr_tbl.rows[0].cells[1].paragraphs[0]
+        p_cls.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        r_cls = p_cls.add_run(f"Kelas : {class_name}")
+        r_cls.bold = True
+        r_cls.font.size = Pt(11)
+
+        ag_tbl = doc.add_table(rows=2, cols=4)
+        ag_tbl.style = "Table Grid"
+        ag_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+        headers = ["No", "Hari /\nTanggal", "Uraian / Pokok Bahasan", "Keterangan"]
+        widths = [Inches(0.45), Inches(1.55), Inches(3.45), Inches(1.45)]
+        for ci, h_txt in enumerate(headers):
+            c0 = ag_tbl.rows[0].cells[ci]
+            c0.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            p0 = c0.paragraphs[0]
+            p0.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r0 = p0.add_run(h_txt)
+            r0.bold = True
+            r0.font.size = Pt(9.5)
+
+            c1 = ag_tbl.rows[1].cells[ci]
+            c1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            p1 = c1.paragraphs[0]
+            p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r1 = p1.add_run(str(ci + 1))
+            r1.bold = True
+            r1.font.size = Pt(8.5)
+
+        if not agenda_rows:
+            rc = ag_tbl.add_row().cells
+            rc[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            rc[0].paragraphs[0].add_run("1").font.size = Pt(9)
+            rc[2].paragraphs[0].add_run("Belum ada catatan agenda pertemuan.").font.size = Pt(9)
+        else:
+            for idx, item in enumerate(agenda_rows, start=1):
+                rc = ag_tbl.add_row().cells
+                vals = [f"{idx}.", item["hari_tgl"], item["uraian"], item["ket"]]
+                for ci, val in enumerate(vals):
+                    p = rc[ci].paragraphs[0]
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER if ci == 0 else WD_ALIGN_PARAGRAPH.LEFT
+                    run = p.add_run(val)
+                    run.font.size = Pt(9)
+
+        for row_obj in ag_tbl.rows:
+            for ci, w in enumerate(widths):
+                row_obj.cells[ci].width = w
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        safe_subj = re.sub(r"[^A-Za-z0-9_-]+", "_", subject_name or "Mapel")
+        safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", class_name or "Kelas")
+        filename = f"Buku_Agenda_Mengajar_{safe_subj}_{safe_cls}.docx"
+        return buf.getvalue(), filename

@@ -30,7 +30,7 @@ class EmployeeController(BaseController, prefix="/employees", tags=["Employees"]
 
     @classmethod
     def register_routes(cls):
-        cls.router.dependencies.append(Depends(require_roles(["tu", "kurikulum", "admin", "superadmin", "guru", "walikelas", "kepala_sekolah", "guru_piket"])))
+        cls.router.dependencies.append(Depends(require_roles(["tu", "kurikulum", "admin", "superadmin", "kaprodi", "guru", "walikelas", "kepala_sekolah", "guru_piket"])))
         @cls.router.get("/", status_code=status.HTTP_200_OK)
         def get_employees(pagination: PaginationParams = Depends(),db: Session = Depends(get_db)):
             try:

@@ -52,7 +52,7 @@ class EmailService:
 
         try:
             logger.info(f"Connecting to SMTP server {config['server']}:{config['port']}...")
-            server = smtplib.SMTP(config["server"], config["port"], timeout=5)
+            server = smtplib.SMTP(config["server"], config["port"], timeout=15)
             
             # If server supports TLS and credentials provided
             if config["username"] and config["password"] and config["username"] != "your_email@gmail.com":

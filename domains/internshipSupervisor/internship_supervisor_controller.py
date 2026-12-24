@@ -13,6 +13,8 @@ from domains.internshipSupervisor.dto.internship_supervisor_dto import (
     LogbookAttendanceCheckDTO,
     SaveFooterSignatureDTO,
     SaveInternshipAttendanceDTO,
+    SaveInternshipGradesDTO,
+    SaveInternshipMajorTpDTO,
     SaveInternshipScheduleDTO,
     UpdateInternshipRegistrationDTO,
     UpdateInternshipSupervisorDTO,
@@ -23,6 +25,7 @@ from domains.internshipSupervisor.dto.internship_supervisor_dto import (
 
 _service = InternshipSupervisorService()
 SUPERVISOR_MANAGER_ROLES = ["tu", "kurikulum", "waka_kurikulum", "admin", "superadmin"]
+KAPRODI_ROLES = ["kaprodi"]
 PKL_REGISTRATION_ROLES = [
     "tu",
     "kurikulum",
@@ -30,11 +33,13 @@ PKL_REGISTRATION_ROLES = [
     "guru_pembimbing",
     "pembimbing_iduka",
     "pembimbing_pkl",
+    "kaprodi",
     "kesiswaan",
     "kepala_sekolah",
     "admin",
     "superadmin",
 ]
+PKL_VIEW_ROLES = [*PKL_REGISTRATION_ROLES, "wali_kelas", "walikelas", "siswa", "student"]
 
 
 class InternshipSupervisorController(
@@ -210,7 +215,7 @@ class InternshipSupervisorController(
         @cls.router.put(
             "/schedules",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
         )
         def save_schedules(
             data: SaveInternshipScheduleDTO,
@@ -223,6 +228,10 @@ class InternshipSupervisorController(
                     own_id = payload.get("supervisor_id") or payload.get("sub")
                     if own_id:
                         data.id_internship_supervisor = own_id
+                elif role in ("siswa", "student"):
+                    data.id_internship_supervisor = _service.get_student_supervisor_id(
+                        db, payload.get("sub")
+                    )
                 saved = _service.save_schedules(db, data)
                 return cls.handle_success(
                     data=saved,
@@ -236,7 +245,7 @@ class InternshipSupervisorController(
         @cls.router.get(
             "/attendances/registrations",
             status_code=status.HTTP_200_OK,
-            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+            dependencies=[Depends(require_roles(PKL_VIEW_ROLES))],
         )
         def get_accessible_pkl_registrations(
             payload: dict = Depends(get_current_user_payload),
@@ -503,6 +512,137 @@ class InternshipSupervisorController(
                 return cls.handle_success(
                     data=record,
                     message="Profil pembimbing PKL berhasil diperbarui",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/major-tp",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*KAPRODI_ROLES, *PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def get_pkl_major_tp(
+            id_major: str = Query(...),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_major_tp(db, id_major)
+                return cls.handle_success(
+                    data=data,
+                    message="Data TP PKL jurusan berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/major-tp",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(KAPRODI_ROLES))],
+        )
+        def save_pkl_major_tp(
+            data: SaveInternshipMajorTpDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                result = _service.save_major_tp(db, data, payload)
+                return cls.handle_success(
+                    data=result,
+                    message="TP PKL jurusan berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/grades",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_VIEW_ROLES))],
+        )
+        def get_pkl_grades(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_grades(db, id_registration, payload)
+                return cls.handle_success(
+                    data=data,
+                    message="Data penilaian PKL berhasil dimuat",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.post(
+            "/grades",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_REGISTRATION_ROLES))],
+        )
+        def save_pkl_grades(
+            data: SaveInternshipGradesDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                result = _service.save_grades(db, data, payload)
+                return cls.handle_success(
+                    data=result,
+                    message="Penilaian PKL berhasil disimpan",
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/grades/export-docx",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_VIEW_ROLES))],
+        )
+        def export_pkl_grades_docx(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf = _service.export_grades_docx(db, id_registration, payload)
+                return Response(
+                    content=buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="Daftar_Nilai_PKL_{id_registration[:8]}.docx"'
+                    },
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/grades/export-rapor-docx",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(PKL_VIEW_ROLES))],
+        )
+        def export_pkl_rapor_docx(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf = _service.export_rapor_pkl_docx(db, id_registration, payload)
+                return Response(
+                    content=buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="Rapor_PKL_{id_registration[:8]}.docx"'
+                    },
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)

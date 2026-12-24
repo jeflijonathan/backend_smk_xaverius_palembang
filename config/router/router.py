@@ -42,6 +42,7 @@ class Router:
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["Content-Disposition"],
         )
         self.app.state.limiter = limiter
         self.app.add_exception_handler(

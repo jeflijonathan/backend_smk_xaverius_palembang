@@ -13,6 +13,8 @@ from domains.auth.dto.auth_dto import (
     SelectRoleRequest,
     AuthResponseData,
     ProfileUpdateRequest,
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
 )
 from domains.auth.auth_middleware import get_current_user_payload
 from domains.users.user_model import UserModel
@@ -394,6 +396,42 @@ class AuthController(BaseController, prefix="/auth", tags=["Authentication"]):
                     },
                     message=f"Role aktif berhasil diatur ke '{canonical_role}'",
                 )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/forgot-password", status_code=status.HTTP_200_OK)
+        def forgot_password(
+            data: ForgotPasswordRequest,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                result = cls._service.request_password_reset(
+                    db, data.portal, data.identifier_or_email
+                )
+                return cls.handle_success(
+                    data=result,
+                    message=f"Kode OTP reset kata sandi telah dikirim ke {result['masked_email']}",
+                )
+            except ValueError as error:
+                cls.handle_error(detail=str(error), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/reset-password", status_code=status.HTTP_200_OK)
+        def reset_password(
+            data: ResetPasswordRequest,
+            db: Session = Depends(get_db),
+        ):
+            try:
+                result = cls._service.reset_password(
+                    db, data.email, data.otp_code, data.token, data.new_password
+                )
+                return cls.handle_success(
+                    data=result,
+                    message="Kata sandi berhasil diperbarui. Silakan login dengan kata sandi baru Anda.",
+                )
+            except ValueError as error:
+                cls.handle_error(detail=str(error), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

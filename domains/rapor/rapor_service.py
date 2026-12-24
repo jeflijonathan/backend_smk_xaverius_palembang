@@ -2,7 +2,7 @@ import json
 from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_
-from domains.classes.class_model import ClassModel, ClassDetailModel
+from domains.classes.class_model import ClassModel, ClassDetailModel, class_student_association
 from domains.student.student_model import StudentModel
 from domains.subject.subject_model import SchoolSubjectModel
 from domains.categorySubject.category_subject_model import CategorySubjectModel
@@ -59,6 +59,31 @@ class RaporService:
         roles = [str(r).lower().strip() for r in (payload.get("roles") or [])]
         return any(r in MANAGER_ROLES for r in roles)
 
+    def _is_student(self, payload: Dict[str, Any]) -> bool:
+        active = str(payload.get("active_role") or "").lower().strip()
+        if active:
+            return active in ("siswa", "student")
+        roles = [str(r).lower().strip() for r in (payload.get("roles") or [])]
+        return any(r in ("siswa", "student") for r in roles) and not any(
+            r in MANAGER_ROLES for r in roles
+        )
+
+    def _get_student(self, db: Session, user_payload: Dict[str, Any]) -> Optional[StudentModel]:
+        user_id = str(user_payload.get("sub") or user_payload.get("user_id") or "").strip()
+        identifier = str(user_payload.get("identifier") or "").strip()
+        conds = []
+        if user_id:
+            conds.append(StudentModel.user_id == user_id)
+        if identifier:
+            conds.append(StudentModel.nis == identifier)
+        if not conds:
+            return None
+        return (
+            db.query(StudentModel)
+            .filter(or_(*conds), StudentModel.deleted_at.is_(None))
+            .first()
+        )
+
     def _get_employee(self, db: Session, user_id: str) -> Optional[EmployeeModel]:
         return (
             db.query(EmployeeModel)
@@ -93,7 +118,40 @@ class RaporService:
         classes = q.order_by(ClassModel.name.asc()).all()
 
         is_mgr = self._is_manager(user_payload)
-        emp = None if is_mgr else self._get_employee(db, str(user_payload.get("sub") or ""))
+        is_stu = self._is_student(user_payload)
+        student_self = self._get_student(db, user_payload) if is_stu else None
+        if is_stu:
+            if not student_self:
+                return []
+            stu_q = (
+                db.query(ClassModel)
+                .options(
+                    joinedload(ClassModel.class_guardian),
+                    joinedload(ClassModel.details).joinedload(ClassDetailModel.class_guardian),
+                )
+                .join(
+                    class_student_association,
+                    ClassModel.id == class_student_association.c.id_class,
+                )
+                .filter(
+                    class_student_association.c.id_student == student_self.id,
+                    ClassModel.deleted_at.is_(None),
+                )
+            )
+            if id_school_information:
+                filtered_classes = stu_q.filter(
+                    or_(
+                        ClassModel.id_school_information == id_school_information,
+                        ClassModel.details.any(
+                            ClassDetailModel.id_school_information == id_school_information
+                        ),
+                    )
+                ).order_by(ClassModel.name.asc()).all()
+                classes = filtered_classes if filtered_classes else stu_q.order_by(ClassModel.name.asc()).all()
+            else:
+                classes = stu_q.order_by(ClassModel.name.asc()).all()
+
+        emp = None if (is_mgr or is_stu) else self._get_employee(db, str(user_payload.get("sub") or ""))
 
         result = []
         for cls in classes:
@@ -104,15 +162,21 @@ class RaporService:
                     None,
                 )
             guardian = (detail.class_guardian if detail and detail.class_guardian else None) or cls.class_guardian
-            if not guardian:
-                continue
-            if not is_mgr:
-                if not emp or guardian.id != emp.id:
+
+            if not is_stu:
+                if not guardian:
                     continue
+                if not is_mgr:
+                    if not emp or guardian.id != emp.id:
+                        continue
 
             guardian_name = (
-                getattr(guardian, "formatted_name", None)
-                or f"{guardian.first_name} {guardian.last_name or ''}".strip()
+                (
+                    getattr(guardian, "formatted_name", None)
+                    or f"{guardian.first_name} {guardian.last_name or ''}".strip()
+                )
+                if guardian
+                else "-"
             )
             students_list = [
                 {
@@ -122,7 +186,7 @@ class RaporService:
                     "nama": f"{s.first_name} {s.last_name or ''}".strip(),
                 }
                 for s in (cls.students or [])
-                if s.deleted_at is None
+                if s.deleted_at is None and (not is_stu or (student_self and s.id == student_self.id))
             ]
             students_list.sort(key=lambda x: x["nama"])
             result.append(
@@ -131,7 +195,7 @@ class RaporService:
                     "name": cls.name,
                     "kelas": cls.kelas,
                     "wali_kelas_name": guardian_name,
-                    "wali_kelas_id": guardian.id,
+                    "wali_kelas_id": guardian.id if guardian else None,
                     "students": students_list,
                 }
             )

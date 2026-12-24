@@ -1,11 +1,14 @@
 import calendar as py_calendar
+import io
 import os
 import re
 import shutil
 from datetime import datetime, date as date_type, timedelta
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy import or_, and_
 from sqlalchemy.orm import Session
+from domains.auth.role_model import RoleModel
+from domains.users.user_model import UserModel
 from domains.dailyAttendance.daily_attendance_model import (
     CounselingFollowUpModel,
     DailyStudentAttendanceModel,
@@ -2539,3 +2542,462 @@ class DailyAttendanceService:
         db.commit()
         db.refresh(rec)
         return self._serialize_counseling_follow_up(rec)
+
+    def _get_class_and_signers(
+        self,
+        db: Session,
+        id_class: str,
+        id_school_information: str,
+    ) -> Dict[str, str]:
+        cls_obj = db.query(ClassModel).filter(ClassModel.id == id_class).first()
+        class_name = cls_obj.name if cls_obj else "-"
+
+        school_info = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id == id_school_information)
+            .first()
+        )
+        periode = school_info.periode if school_info else ""
+
+        wali_name = "-"
+        guardian_id = cls_obj.id_class_guardian if cls_obj else None
+        if not guardian_id:
+            cd = (
+                db.query(ClassDetailModel)
+                .filter(
+                    ClassDetailModel.id_class == id_class,
+                    ClassDetailModel.id_school_information == id_school_information,
+                    ClassDetailModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if cd:
+                guardian_id = cd.id_class_guardian
+        if guardian_id:
+            emp = (
+                db.query(EmployeeModel)
+                .filter(EmployeeModel.id == guardian_id, EmployeeModel.deleted_at.is_(None))
+                .first()
+            )
+            if emp:
+                wali_name = f"{emp.first_name} {emp.last_name or ''}".strip()
+
+        kepsek_name = "-"
+        kepsek_user = (
+            db.query(UserModel)
+            .join(UserModel.roles)
+            .filter(RoleModel.name.ilike("%kepala%sekolah%"))
+            .first()
+        )
+        if kepsek_user:
+            kepsek_emp = (
+                db.query(EmployeeModel)
+                .filter(EmployeeModel.user_id == kepsek_user.id, EmployeeModel.deleted_at.is_(None))
+                .first()
+            )
+            if kepsek_emp:
+                kepsek_name = f"{kepsek_emp.first_name} {kepsek_emp.last_name or ''}".strip()
+            else:
+                kepsek_name = kepsek_user.full_name or kepsek_user.username or "-"
+
+        return {
+            "class_name": class_name,
+            "periode": periode,
+            "wali_kelas": wali_name,
+            "kepala_sekolah": kepsek_name,
+        }
+
+    @staticmethod
+    def _set_cell_margins(cell, top=40, bottom=40, left=60, right=60):
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        tcPr = cell._tc.get_or_add_tcPr()
+        tcMar = OxmlElement("w:tcMar")
+        for m, val in [("top", top), ("bottom", bottom), ("left", left), ("right", right)]:
+            node = OxmlElement(f"w:{m}")
+            node.set(qn("w:w"), str(val))
+            node.set(qn("w:type"), "dxa")
+            tcMar.append(node)
+        tcPr.append(tcMar)
+
+    @staticmethod
+    def _remove_table_borders(table):
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        tblPr = table._tbl.tblPr
+        borders = OxmlElement("w:tblBorders")
+        for b_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            b = OxmlElement(f"w:{b_name}")
+            b.set(qn("w:val"), "none")
+            borders.append(b)
+        tblPr.append(borders)
+
+    def export_monthly_ledger_docx(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        year: int,
+        month: int,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bytes, str]:
+        """Export Format 1: BUKU ABSENSI MURID (Bulanan tanggal 1-31)."""
+        from docx import Document
+        from docx.shared import Inches, Pt
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+        from docx.enum.section import WD_ORIENT
+
+        ledger = self.get_monthly_ledger(
+            db, id_school_information, id_class, year, month, user_payload
+        )
+        meta = self._get_class_and_signers(db, id_class, id_school_information)
+        months_id = [
+            "", "JANUARI", "FEBRUARI", "MARET", "APRIL", "MEI", "JUNI",
+            "JULI", "AGUSTUS", "SEPTEMBER", "OKTOBER", "NOVEMBER", "DESEMBER",
+        ]
+        month_name = months_id[month] if 1 <= month <= 12 else str(month)
+        max_days = ledger.get("days_in_month", 31)
+        rows = ledger.get("rows", [])
+        effective_days = ledger.get("effective_days", [])
+
+        doc = Document()
+        sec = doc.sections[0]
+        sec.orientation = WD_ORIENT.LANDSCAPE
+        sec.page_width = Inches(11.69)
+        sec.page_height = Inches(8.27)
+        sec.top_margin = Inches(0.4)
+        sec.bottom_margin = Inches(0.35)
+        sec.left_margin = Inches(0.35)
+        sec.right_margin = Inches(0.35)
+
+        p_title = doc.add_paragraph()
+        p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_title.paragraph_format.space_after = Pt(6)
+        r_t = p_title.add_run("BUKU ABSENSI MURID")
+        r_t.bold = True
+        r_t.font.size = Pt(14)
+
+        info_tbl = doc.add_table(rows=1, cols=2)
+        info_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        self._remove_table_borders(info_tbl)
+        p_l = info_tbl.rows[0].cells[0].paragraphs[0]
+        r_l = p_l.add_run(f"BULAN : {month_name} {year}")
+        r_l.bold = True
+        r_l.font.size = Pt(9.5)
+        p_r = info_tbl.rows[0].cells[1].paragraphs[0]
+        p_r.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        r_r = p_r.add_run(f"KELAS : {meta['class_name']}")
+        r_r.bold = True
+        r_r.font.size = Pt(9.5)
+
+        total_cols = 4 + 31 + 4 + 1
+        table = doc.add_table(rows=2, cols=total_cols)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+        for c_idx in (0, 1, 2, 3, 39):
+            table.rows[0].cells[c_idx].merge(table.rows[1].cells[c_idx])
+        table.rows[0].cells[4].merge(table.rows[0].cells[34])
+        table.rows[0].cells[35].merge(table.rows[0].cells[38])
+
+        def _set_hdr(cell, text, size=8):
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            self._set_cell_margins(cell, top=25, bottom=25, left=20, right=20)
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(0)
+            r = p.add_run(text)
+            r.bold = True
+            r.font.size = Pt(size)
+
+        _set_hdr(table.rows[0].cells[0], "No.", 8)
+        _set_hdr(table.rows[0].cells[1], "No.\nInduk", 7.5)
+        _set_hdr(table.rows[0].cells[2], "Nama Murid", 8)
+        _set_hdr(table.rows[0].cells[3], "L/P", 8)
+        _set_hdr(table.rows[0].cells[4], "T A N G G A L", 8.5)
+        _set_hdr(table.rows[0].cells[35], "Absen", 8)
+        _set_hdr(table.rows[0].cells[39], "Ket", 8)
+
+        for d in range(1, 32):
+            _set_hdr(table.rows[1].cells[3 + d], str(d), 7)
+        for offset, lbl in enumerate(["S", "I", "A", "Jml"]):
+            _set_hdr(table.rows[1].cells[35 + offset], lbl, 7.5)
+
+        col_widths = (
+            [Inches(0.3), Inches(0.55), Inches(1.8), Inches(0.3)]
+            + [Inches(0.2)] * 31
+            + [Inches(0.24), Inches(0.24), Inches(0.24), Inches(0.3), Inches(0.8)]
+        )
+
+        total_s = 0
+        total_i = 0
+        total_a = 0
+
+        for r_data in rows:
+            rc = table.add_row().cells
+            total_s += int(r_data.get("sakit") or 0)
+            total_i += int(r_data.get("izin") or 0)
+            total_a += int(r_data.get("alpa") or 0)
+
+            vals = [
+                str(r_data.get("no", "")),
+                str(r_data.get("nis", "")),
+                str(r_data.get("name", "")),
+                str(r_data.get("gender", "-")),
+            ]
+            days_map = r_data.get("days") or {}
+            for d in range(1, 32):
+                if d > max_days:
+                    vals.append("")
+                else:
+                    code = days_map.get(str(d))
+                    if code == "HADIR":
+                        vals.append(".")
+                    elif code == "SAKIT":
+                        vals.append("S")
+                    elif code == "IZIN":
+                        vals.append("I")
+                    elif code == "ALPA":
+                        vals.append("A")
+                    else:
+                        vals.append("")
+            vals.extend([
+                str(r_data["sakit"]) if r_data.get("sakit") else "",
+                str(r_data["izin"]) if r_data.get("izin") else "",
+                str(r_data["alpa"]) if r_data.get("alpa") else "",
+                str(r_data["total_absent"]) if r_data.get("total_absent") else "",
+                str(r_data.get("ket") or ""),
+            ])
+
+            for c_idx, txt in enumerate(vals):
+                cell = rc[c_idx]
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                self._set_cell_margins(cell, top=18, bottom=18, left=18, right=18)
+                p = cell.paragraphs[0]
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT if c_idx in (2, 39) else WD_ALIGN_PARAGRAPH.CENTER
+                p.paragraph_format.space_before = Pt(0)
+                p.paragraph_format.space_after = Pt(0)
+                run = p.add_run(txt)
+                run.font.size = Pt(7.5)
+
+        for row_obj in table.rows:
+            for c_idx, w in enumerate(col_widths):
+                row_obj.cells[c_idx].width = w
+
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+        denom = max(1, len(effective_days) * max(1, len(rows)))
+        pct_i = (total_i / denom) * 100.0
+        pct_s = (total_s / denom) * 100.0
+        pct_a = (total_a / denom) * 100.0
+
+        ftr = doc.add_table(rows=1, cols=3)
+        ftr.alignment = WD_TABLE_ALIGNMENT.CENTER
+        self._remove_table_borders(ftr)
+
+        p_pct = ftr.rows[0].cells[0].paragraphs[0]
+        p_pct.paragraph_format.space_after = Pt(0)
+        r_p = p_pct.add_run(
+            f"Absensi :\n"
+            f"Izin ( I )   : {total_i} / {denom} x 100 = {pct_i:.2f} %\n"
+            f"Sakit ( S ) : {total_s} / {denom} x 100 = {pct_s:.2f} %\n"
+            f"Alpa ( A )  : {total_a} / {denom} x 100 = {pct_a:.2f} %"
+        )
+        r_p.font.size = Pt(8.5)
+
+        p_ks = ftr.rows[0].cells[1].paragraphs[0]
+        p_ks.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_ks = p_ks.add_run(
+            f"Mengetahui,\nKepala Sekolah,\n\n\n\n{meta['kepala_sekolah']}"
+        )
+        r_ks.font.size = Pt(8.5)
+
+        last_day_str = f"{max_days:02d} {month_name.capitalize()} {year}"
+        p_wk = ftr.rows[0].cells[2].paragraphs[0]
+        p_wk.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_wk = p_wk.add_run(
+            f"Palembang, {last_day_str}\nWali Kelas,\n\n\n\n{meta['wali_kelas']}"
+        )
+        r_wk.font.size = Pt(8.5)
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", meta["class_name"])
+        filename = f"Buku_Absensi_Murid_{safe_cls}_{month_name}_{year}.docx"
+        return buf.getvalue(), filename
+
+    def export_daily_cards_docx(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        semester: str = "ALL",
+        month_key: Optional[str] = None,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bytes, str]:
+        """Export Format 2: DAFTAR ABSENSI HARIAN PESERTA DIDIK (Grid 2x3 kartu per halaman)."""
+        from docx import Document
+        from docx.shared import Inches, Pt
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+
+        meetings_res = self.get_daily_meetings(
+            db, id_school_information, id_class, user_payload
+        )
+        meta = self._get_class_and_signers(db, id_class, id_school_information)
+        all_meetings = meetings_res.get("meetings", [])
+
+        sem_norm = (semester or "ALL").strip().upper()
+        mk_norm = (month_key or "ALL").strip()
+        filtered: List[Dict[str, Any]] = []
+        for m in all_meetings:
+            d_str = m.get("date") or ""
+            sem_lbl = str(m.get("semester") or "").lower()
+            if sem_norm == "GANJIL":
+                if "genap" in sem_lbl:
+                    continue
+                if "ganjil" not in sem_lbl and len(d_str) >= 7 and int(d_str[5:7]) < 7:
+                    continue
+            elif sem_norm == "GENAP":
+                if "ganjil" in sem_lbl:
+                    continue
+                if "genap" not in sem_lbl and len(d_str) >= 7 and int(d_str[5:7]) >= 7:
+                    continue
+            if mk_norm != "ALL" and not d_str.startswith(mk_norm):
+                continue
+            filtered.append(m)
+
+        if not filtered:
+            filtered = all_meetings[:6]
+
+        doc = Document()
+        sec = doc.sections[0]
+        sec.page_width = Inches(8.27)
+        sec.page_height = Inches(11.69)
+        sec.top_margin = Inches(0.4)
+        sec.bottom_margin = Inches(0.35)
+        sec.left_margin = Inches(0.4)
+        sec.right_margin = Inches(0.4)
+
+        chunk_size = 6
+        chunks = [filtered[i : i + chunk_size] for i in range(0, len(filtered), chunk_size)]
+        if not chunks:
+            chunks = [[]]
+
+        for page_idx, chunk in enumerate(chunks):
+            if page_idx > 0:
+                doc.add_page_break()
+
+            hdr = doc.add_paragraph()
+            hdr.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            hdr.paragraph_format.space_after = Pt(6)
+            r1 = hdr.add_run(
+                f"DAFTAR ABSENSI HARIAN PESERTA DIDIK KELAS {meta['class_name']}\n"
+                f"SMK XAVERIUS PALEMBANG\n"
+                f"TAHUN AJARAN {meta['periode'] or '-'}"
+            )
+            r1.bold = True
+            r1.font.size = Pt(10)
+
+            grid = doc.add_table(rows=3, cols=2)
+            grid.alignment = WD_TABLE_ALIGNMENT.CENTER
+            self._remove_table_borders(grid)
+
+            for slot_idx in range(6):
+                r_idx = slot_idx // 2
+                c_idx = slot_idx % 2
+                outer_cell = grid.rows[r_idx].cells[c_idx]
+                outer_cell.width = Inches(3.7)
+                self._set_cell_margins(outer_cell, top=40, bottom=60, left=60, right=60)
+                outer_cell.paragraphs[0].paragraph_format.space_after = Pt(0)
+
+                if slot_idx >= len(chunk):
+                    continue
+
+                m = chunk[slot_idx]
+                d_str = m.get("date") or ""
+                try:
+                    dt_obj = datetime.strptime(d_str, "%Y-%m-%d")
+                    d_fmt = dt_obj.strftime("%d - %m - %Y")
+                except Exception:
+                    d_fmt = d_str
+
+                card_tbl = outer_cell.add_table(rows=2, cols=5)
+                card_tbl.style = "Table Grid"
+                card_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+                card_tbl.rows[0].cells[0].merge(card_tbl.rows[0].cells[4])
+                p_top = card_tbl.rows[0].cells[0].paragraphs[0]
+                p_top.paragraph_format.space_before = Pt(0)
+                p_top.paragraph_format.space_after = Pt(0)
+                r_top = p_top.add_run(f"Hari / Tanggal : {m.get('day', '')} / {d_fmt}")
+                r_top.bold = True
+                r_top.font.size = Pt(8)
+                self._set_cell_margins(card_tbl.rows[0].cells[0], top=25, bottom=25, left=40, right=40)
+
+                col_hdrs = ["No", "Nama", "S", "I", "Tanpa Keterangan"]
+                sub_widths = [Inches(0.32), Inches(1.78), Inches(0.3), Inches(0.3), Inches(0.85)]
+                for ci, h_txt in enumerate(col_hdrs):
+                    c = card_tbl.rows[1].cells[ci]
+                    c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                    self._set_cell_margins(c, top=20, bottom=20, left=25, right=25)
+                    p = c.paragraphs[0]
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p.paragraph_format.space_before = Pt(0)
+                    p.paragraph_format.space_after = Pt(0)
+                    rh = p.add_run(h_txt)
+                    rh.bold = True
+                    rh.font.size = Pt(7.5)
+
+                absents = m.get("absent_students") or []
+                total_display_rows = max(6, len(absents))
+                for ri in range(total_display_rows):
+                    row_cells = card_tbl.add_row().cells
+                    if len(absents) == 0:
+                        if ri == 2:
+                            row_cells[1].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            rn = row_cells[1].paragraphs[0].add_run("Nihil" if m.get("is_recorded") else "-")
+                            rn.bold = True
+                            rn.italic = True
+                            rn.font.size = Pt(8.5)
+                    elif ri < len(absents):
+                        ab = absents[ri]
+                        st_code = (ab.get("status") or "").upper()
+                        vals = [
+                            str(ri + 1),
+                            str(ab.get("name") or "-"),
+                            "✓" if st_code == "SAKIT" else "",
+                            "✓" if st_code == "IZIN" else "",
+                            "✓" if st_code == "ALPA" else "",
+                        ]
+                        for ci, v in enumerate(vals):
+                            p = row_cells[ci].paragraphs[0]
+                            p.alignment = WD_ALIGN_PARAGRAPH.LEFT if ci == 1 else WD_ALIGN_PARAGRAPH.CENTER
+                            p.paragraph_format.space_before = Pt(0)
+                            p.paragraph_format.space_after = Pt(0)
+                            rv = p.add_run(v)
+                            rv.font.size = Pt(7.5)
+                    for ci in range(5):
+                        self._set_cell_margins(row_cells[ci], top=18, bottom=18, left=25, right=25)
+                        row_cells[ci].paragraphs[0].paragraph_format.space_before = Pt(0)
+                        row_cells[ci].paragraphs[0].paragraph_format.space_after = Pt(0)
+
+                for r_obj in card_tbl.rows:
+                    for ci, w in enumerate(sub_widths):
+                        r_obj.cells[ci].width = w
+
+                p_sig = outer_cell.add_paragraph()
+                p_sig.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                p_sig.paragraph_format.space_before = Pt(4)
+                p_sig.paragraph_format.space_after = Pt(2)
+                rs = p_sig.add_run("Ketua Kelas\n\n...........................")
+                rs.font.size = Pt(7.5)
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", meta["class_name"])
+        filename = f"Daftar_Absensi_Harian_{safe_cls}.docx"
+        return buf.getvalue(), filename

@@ -135,6 +135,69 @@ class ScheduleService:
         classes_parsed = json.loads(record.classes_data) if record.classes_data and isinstance(record.classes_data, str) else (record.classes_data or [])
         approval_parsed = json.loads(record.approval_data) if getattr(record, "approval_data", None) and isinstance(record.approval_data, str) else (getattr(record, "approval_data", None) or None)
 
+        # Sinkronkan nama guru dari tabel EmployeeModel berdasarkan teacherId / NIY
+        try:
+            from domains.employee.employee_model import EmployeeModel
+            employees = (
+                db.query(EmployeeModel)
+                .filter(EmployeeModel.deleted_at.is_(None))
+                .all()
+            )
+            emp_by_id = {str(e.id): e for e in employees if e.id}
+            emp_by_niy = {str(e.niy).strip(): e for e in employees if getattr(e, "niy", None)}
+
+            def _live_emp_name(emp_obj: EmployeeModel) -> str:
+                return (
+                    getattr(emp_obj, "formatted_name", None)
+                    or f"{getattr(emp_obj, 'first_name', '') or ''} {getattr(emp_obj, 'last_name', '') or ''}".strip()
+                ).strip()
+
+            teacher_by_code = {}
+            if isinstance(teachers_parsed, list):
+                for t in teachers_parsed:
+                    if not isinstance(t, dict):
+                        continue
+                    tid = str(t.get("teacherId") or "").strip()
+                    niy = str(t.get("niy") or "").strip()
+                    emp_obj = emp_by_id.get(tid) or (emp_by_niy.get(niy) if niy else None)
+                    if emp_obj:
+                        live_name = _live_emp_name(emp_obj)
+                        if live_name:
+                            t["name"] = live_name
+                        t["teacherId"] = str(emp_obj.id)
+                        if getattr(emp_obj, "niy", None):
+                            t["niy"] = emp_obj.niy
+                    if t.get("code") is not None:
+                        teacher_by_code[t.get("code")] = t
+
+            def _sync_piket_list(piket_list: Any) -> None:
+                if not isinstance(piket_list, list):
+                    return
+                for p in piket_list:
+                    if not isinstance(p, dict):
+                        continue
+                    tid = str(p.get("teacherId") or "").strip()
+                    emp_obj = emp_by_id.get(tid) if tid else None
+                    if not emp_obj and p.get("teacherCode") in teacher_by_code:
+                        t_match = teacher_by_code[p.get("teacherCode")]
+                        t_tid = str(t_match.get("teacherId") or "").strip()
+                        if t_tid:
+                            emp_obj = emp_by_id.get(t_tid)
+                    if emp_obj:
+                        live_name = _live_emp_name(emp_obj)
+                        if live_name:
+                            p["name"] = live_name
+                        p["teacherId"] = str(emp_obj.id)
+                    elif p.get("teacherCode") in teacher_by_code and teacher_by_code[p.get("teacherCode")].get("name"):
+                        p["name"] = teacher_by_code[p.get("teacherCode")]["name"]
+
+            _sync_piket_list(guru_piket_parsed)
+            if isinstance(approval_parsed, dict) and isinstance(approval_parsed.get("semesterGuruPiket"), dict):
+                for sem_list in approval_parsed["semesterGuruPiket"].values():
+                    _sync_piket_list(sem_list)
+        except Exception as err:
+            print(f"[Warning Sync Employee Names in Schedule]: {err}")
+
         # Merge data dari tabel khusus schedule_class_extras ke dalam matrix_parsed
         try:
             extras_from_table = self.get_class_extras_by_school_info(db, id_school_information)

@@ -32,3 +32,12 @@ class UpdateParentDTO(BaseModel):
     occupation: Optional[str] = None
     income: Optional[str] = None
     student_ids: Optional[List[str]] = None
+
+
+class UpdateMyParentProfileDTO(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    email: Optional[str] = None
+    phone_number: Optional[str] = None
+    occupation: Optional[str] = None
+    income: Optional[str] = None
+    password: Optional[str] = None

@@ -85,6 +85,8 @@ class SaveInternshipAttendanceDTO(BaseModel):
     jam_pulang: Optional[str] = Field(None, max_length=20)
     status: str = Field("HADIR", max_length=20)
     ket_tidak_hadir: Optional[str] = None
+    surat_izin: Optional[str] = None
+    surat_izin_filename: Optional[str] = Field(None, max_length=255)
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     face_image_base64: Optional[str] = None
@@ -118,6 +120,39 @@ class CreateLogbookEntryDTO(BaseModel):
     activity_description: Optional[str] = None
 
 
+class InternshipGradeSubItemDTO(BaseModel):
+    id: str
+    code: str
+    title: str
+    ketercapaian: Optional[str] = ""
+    score: Optional[float] = None
+    sub_items: List["InternshipGradeSubItemDTO"] = []
+
+
+InternshipGradeSubItemDTO.model_rebuild()
+
+
+class InternshipGradeTpItemDTO(BaseModel):
+    id: str
+    code: str
+    title: str
+    ketercapaian: Optional[str] = ""
+    score: Optional[float] = None
+    sub_items: List[InternshipGradeSubItemDTO] = []
+
+
+class SaveInternshipGradesDTO(BaseModel):
+    id_registration: str
+    project_title: Optional[str] = None
+    notes: Optional[str] = None
+    items: List[InternshipGradeTpItemDTO] = []
+
+
+class SaveInternshipMajorTpDTO(BaseModel):
+    id_major: str
+    items: List[InternshipGradeTpItemDTO] = []
+
+
 class UpdateLogbookDescriptionDTO(BaseModel):
     activity_description: str = Field(..., min_length=1)
 
@@ -129,6 +164,39 @@ class LogbookAttendanceCheckDTO(BaseModel):
     latitude: float
     longitude: float
     face_image_base64: str = Field(..., min_length=50)
-    liveness_image_base64: str = Field(..., min_length=50)
+    liveness_image_base64: Optional[str] = None
     liveness_challenge: Optional[str] = Field("TOLEH_KIRI", max_length=40)
     activity_description: Optional[str] = None
+
+
+class InternshipGradeSubItemDTO(BaseModel):
+    id: str
+    code: str
+    title: str
+    ketercapaian: Optional[str] = ""
+    score: Optional[float] = None
+    sub_items: List["InternshipGradeSubItemDTO"] = []
+
+
+InternshipGradeSubItemDTO.model_rebuild()
+
+
+class InternshipGradeTpItemDTO(BaseModel):
+    id: str
+    code: str
+    title: str
+    ketercapaian: Optional[str] = ""
+    score: Optional[float] = None
+    sub_items: List[InternshipGradeSubItemDTO] = []
+
+
+class SaveInternshipGradesDTO(BaseModel):
+    id_registration: str
+    project_title: Optional[str] = None
+    notes: Optional[str] = None
+    items: List[InternshipGradeTpItemDTO] = []
+
+
+class SaveInternshipMajorTpDTO(BaseModel):
+    id_major: str
+    items: List[InternshipGradeTpItemDTO] = []

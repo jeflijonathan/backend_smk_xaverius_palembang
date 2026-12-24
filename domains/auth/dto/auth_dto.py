@@ -72,6 +72,25 @@ class ProfileDetailDTO(BaseModel):
     description: Optional[str] = None
 
 
+class ForgotPasswordRequest(BaseModel):
+    portal: Optional[str] = Field(
+        None,
+        description="Portal akun: pegawai | siswa | orang_tua | pkl (opsional)",
+    )
+    identifier_or_email: str = Field(
+        ..., min_length=1, description="Email terdaftar atau NIY / NIS / Username"
+    )
+
+
+class ResetPasswordRequest(BaseModel):
+    email: Optional[str] = Field(None, description="Email atau identifier akun")
+    otp_code: Optional[str] = Field(None, description="Kode OTP 6 digit dari email")
+    token: Optional[str] = Field(None, description="Token reset dari link email")
+    new_password: str = Field(
+        ..., min_length=6, description="Kata sandi baru (minimal 6 karakter)"
+    )
+
+
 class ProfileResponseDTO(BaseModel):
     user_id: str
     username: str
@@ -105,3 +124,22 @@ class ProfileUpdateRequest(BaseModel):
     zip_code: Optional[str] = None
     phone_number: Optional[str] = None
     description: Optional[str] = None
+
+
+class ForgotPasswordRequest(BaseModel):
+    portal: Optional[str] = Field(
+        None,
+        description="Portal akun: pegawai | siswa | orang_tua | pkl (opsional)",
+    )
+    identifier_or_email: str = Field(
+        ..., min_length=1, description="Email terdaftar atau NIY / NIS / Username"
+    )
+
+
+class ResetPasswordRequest(BaseModel):
+    email: Optional[str] = Field(None, description="Email atau identifier akun")
+    otp_code: Optional[str] = Field(None, description="Kode OTP 6 digit dari email")
+    token: Optional[str] = Field(None, description="Token reset dari link email")
+    new_password: str = Field(
+        ..., min_length=6, description="Kata sandi baru (minimal 6 karakter)"
+    )

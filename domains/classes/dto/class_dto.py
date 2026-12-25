@@ -42,6 +42,8 @@ class StudentSimpleResponse(BaseModel):
     profile_url: Optional[str] = None
     status: Optional[bool] = True
     current_class: Optional[dict] = None
+    is_repeating: Optional[bool] = False
+    repeating_info: Optional[str] = None
 
     class Config:
         from_attributes = True

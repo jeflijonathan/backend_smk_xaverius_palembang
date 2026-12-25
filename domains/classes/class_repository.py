@@ -107,11 +107,147 @@ class ClassRepository(BaseMySQLService[ClassModel]):
             stmt = stmt.options(opt)
         return db.scalars(stmt).unique().first()
 
+    @staticmethod
+    def _extract_grade_level(kelas_val: Optional[str], name_val: Optional[str]) -> Optional[int]:
+        import re as _re
+        for raw in (kelas_val, name_val):
+            s = str(raw or "").strip().upper()
+            if not s:
+                continue
+            m = _re.match(r"^(?:KELAS\s+)?(10|11|12|XII|XI|X)\b", s)
+            if m:
+                tok = m.group(1)
+                if tok in ("10", "X"):
+                    return 10
+                if tok in ("11", "XI"):
+                    return 11
+                if tok in ("12", "XII"):
+                    return 12
+        return None
+
+    @staticmethod
+    def _is_passed_decision(keputusan: Optional[str]) -> bool:
+        k = str(keputusan or "").strip().lower()
+        if not k:
+            return False
+        if any(neg in k for neg in ("tidak", "tinggal", "belum", "ulang")):
+            return False
+        return ("lulus" in k) or ("naik" in k)
+
+    def _evaluate_student_grade_history(
+        self,
+        db: Session,
+        cls_obj: ClassModel,
+        student_ids: List[str],
+    ):
+        """
+        Cek riwayat tingkat kelas yang sama pada tahun ajaran berbeda:
+        - passed_map[sid]: info jika siswa sudah dinyatakan Lulus / Naik Kelas di tingkat ini
+        - repeating_map[sid]: info jika siswa pernah di tingkat ini pada TA berbeda & belum lulus (Mengulang)
+        """
+        passed_map: Dict[str, str] = {}
+        repeating_map: Dict[str, str] = {}
+        if not student_ids or not cls_obj:
+            return passed_map, repeating_map
+
+        target_level = self._extract_grade_level(cls_obj.kelas, cls_obj.name)
+        if not target_level:
+            return passed_map, repeating_map
+
+        from domains.classes.class_model import class_student_association, ClassModel
+        from domains.schoolInformation.school_information_model import SchoolInformationModel
+        from domains.rapor.rapor_model import RaporDecisionModel
+
+        target_si = cls_obj.id_school_information
+
+        # 1. Cek keputusan rapor pada tahun ajaran lain untuk tingkat yang sama
+        rapor_q = (
+            db.query(
+                RaporDecisionModel.id_student,
+                RaporDecisionModel.keputusan_manual,
+                RaporDecisionModel.id_school_information,
+                ClassModel.kelas,
+                ClassModel.name,
+                SchoolInformationModel.periode,
+            )
+            .outerjoin(ClassModel, RaporDecisionModel.id_class == ClassModel.id_class)
+            .outerjoin(
+                SchoolInformationModel,
+                RaporDecisionModel.id_school_information
+                == SchoolInformationModel.id_school_information,
+            )
+            .filter(RaporDecisionModel.id_student.in_(student_ids))
+        )
+        if target_si:
+            rapor_q = rapor_q.filter(RaporDecisionModel.id_school_information != target_si)
+
+        for sid, kep, si_id, c_kelas, c_name, periode in rapor_q.all():
+            lvl = self._extract_grade_level(c_kelas, c_name)
+            if lvl != target_level:
+                continue
+            periode_lbl = f"TP {periode}" if periode else "TA sebelumnya"
+            if self._is_passed_decision(kep):
+                passed_map[sid] = f"{kep} ({c_name or f'Kelas {target_level}'}, {periode_lbl})"
+            elif sid not in passed_map:
+                status_txt = kep.strip() if kep and kep.strip() else "Belum Lulus"
+                repeating_map[sid] = f"Mengulang ({status_txt} - {c_name or f'Kelas {target_level}'}, {periode_lbl})"
+
+        # 2. Cek riwayat kelas pada tahun ajaran lain untuk tingkat yang sama (jika belum ada keputusan lulus -> Mengulang)
+        prev_q = (
+            db.query(
+                class_student_association.c.id_student,
+                ClassModel.kelas,
+                ClassModel.name,
+                ClassModel.id_school_information,
+                SchoolInformationModel.periode,
+            )
+            .join(ClassModel, class_student_association.c.id_class == ClassModel.id_class)
+            .outerjoin(
+                SchoolInformationModel,
+                ClassModel.id_school_information
+                == SchoolInformationModel.id_school_information,
+            )
+            .filter(class_student_association.c.id_student.in_(student_ids))
+            .filter(ClassModel.id_class != cls_obj.id_class)
+        )
+        if target_si:
+            prev_q = prev_q.filter(ClassModel.id_school_information != target_si)
+
+        for sid, c_kelas, c_name, si_id, periode in prev_q.all():
+            if sid in passed_map or sid in repeating_map:
+                continue
+            lvl = self._extract_grade_level(c_kelas, c_name)
+            if lvl == target_level:
+                periode_lbl = f"TP {periode}" if periode else "TA sebelumnya"
+                repeating_map[sid] = f"Mengulang (Belum Lulus - {c_name or f'Kelas {target_level}'}, {periode_lbl})"
+
+        return passed_map, repeating_map
+
     def get_class_students(self, db: Session, id_class: str) -> List[Any]:
         cls_obj = self.find_by_id(db, id_class)
         if not cls_obj:
             return []
-        return list(cls_obj.students)
+        students = list(cls_obj.students)
+        _, repeating_map = self._evaluate_student_grade_history(
+            db, cls_obj, [s.id for s in students]
+        )
+        return [
+            {
+                "id": s.id,
+                "nis": s.nis,
+                "nisn": s.nisn,
+                "first_name": s.first_name,
+                "last_name": s.last_name,
+                "gender": s.gender,
+                "email": s.email,
+                "phone_number": s.phone_number,
+                "profile_url": s.profile_url,
+                "status": s.status,
+                "is_repeating": s.id in repeating_map,
+                "repeating_info": repeating_map.get(s.id),
+            }
+            for s in students
+        ]
 
     def add_students_to_class(
         self, db: Session, id_class: str, student_ids: List[str], force_transfer: bool = False
@@ -122,6 +258,23 @@ class ClassRepository(BaseMySQLService[ClassModel]):
         from domains.student.student_model import StudentModel
         from domains.classes.class_model import class_student_association, ClassModel
         from domains.schoolInformation.school_information_model import SchoolInformationModel
+
+        # Validasi kelulusan rapor pada tingkat kelas yang sama di tahun ajaran sebelumnya
+        target_level = self._extract_grade_level(cls_obj.kelas, cls_obj.name)
+        passed_map, _ = self._evaluate_student_grade_history(db, cls_obj, student_ids)
+        if passed_map:
+            passed_students = (
+                db.query(StudentModel)
+                .filter(StudentModel.id.in_(list(passed_map.keys())))
+                .all()
+            )
+            passed_labels = [
+                f"{s.first_name} {s.last_name or ''}".strip() + f" [{passed_map[s.id]}]"
+                for s in passed_students
+            ]
+            raise ValueError(
+                f"Siswa berikut sudah dinyatakan lulus pada Kelas {target_level} di tahun ajaran sebelumnya sehingga tidak perlu diinput kembali ke Kelas {target_level}: {', '.join(passed_labels)}."
+            )
 
         # Cek apakah ada siswa yang sudah terdaftar di kelas lain DALAM PERIODE YANG SAMA
         # Jika beda periode, siswa diizinkan terdaftar (tidak dianggap konflik)
@@ -244,8 +397,15 @@ class ClassRepository(BaseMySQLService[ClassModel]):
             for row in assoc_rows
         }
 
+        passed_map, repeating_map = self._evaluate_student_grade_history(
+            db, cls_obj, [s.id for s in students]
+        )
+
         result = []
         for s in students:
+            # Siswa yang sudah lulus di tingkat kelas ini pada TA sebelumnya tidak perlu diinput lagi
+            if s.id in passed_map:
+                continue
             curr_class = student_class_map.get(s.id)
             result.append({
                 "id": s.id,
@@ -259,6 +419,8 @@ class ClassRepository(BaseMySQLService[ClassModel]):
                 "profile_url": s.profile_url,
                 "status": s.status,
                 "current_class": curr_class,
+                "is_repeating": s.id in repeating_map,
+                "repeating_info": repeating_map.get(s.id),
             })
         return result
 

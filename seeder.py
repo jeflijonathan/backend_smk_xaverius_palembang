@@ -38,17 +38,17 @@ def generate_uuid():
 ROLES = [
     "guru",
     "kepala_sekolah",
-    "wali_kelas",
-    "bidang_keuangan",
     "guru_piket",
     "kurikulum",
     "guru_pembimbing",
     "pembimbing_iduka",
+    "pembimbing_konseling",
+    "kaprodi",
     "kesiswaan",
-    "admin",
-    "staff",
+    "tu",
     "siswa",
     "pengurus_kelas",
+    "orang_tua",
 ]
 
 

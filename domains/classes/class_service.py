@@ -248,3 +248,184 @@ class ClassService:
     def get_available_students(self, db: Session, id_class: str):
         return self.repo.get_available_students(db, id_class)
 
+    def _get_guardian_class_ids(
+        self,
+        db: Session,
+        emp_id: str,
+        id_school_information: Optional[str] = None,
+    ) -> set:
+        from domains.classes.class_model import ClassModel, ClassDetailModel
+
+        ids = set()
+        q_direct = db.query(ClassModel.id_class).filter(
+            ClassModel.id_class_guardian == emp_id
+        )
+        if id_school_information:
+            q_direct = q_direct.filter(
+                ClassModel.id_school_information == id_school_information
+            )
+        for (cid,) in q_direct.all():
+            ids.add(cid)
+
+        q_detail = db.query(ClassDetailModel.id_class).filter(
+            ClassDetailModel.id_class_guardian == emp_id
+        )
+        if id_school_information:
+            q_detail = q_detail.filter(
+                ClassDetailModel.id_school_information == id_school_information
+            )
+        for (cid,) in q_detail.all():
+            ids.add(cid)
+        return ids
+
+    def get_my_guardian_classes(
+        self,
+        db: Session,
+        user_payload: dict,
+        id_school_information: Optional[str] = None,
+    ):
+        from domains.employee.employee_model import EmployeeModel
+        from domains.classes.class_model import ClassModel
+        from domains.users.user_model import UserModel
+
+        user_id = str(user_payload.get("sub") or "")
+        emp = db.query(EmployeeModel).filter(EmployeeModel.user_id == user_id).first()
+        if not emp:
+            return []
+
+        guardian_ids = self._get_guardian_class_ids(db, emp.id, id_school_information)
+        if not guardian_ids:
+            return []
+
+        classes = (
+            db.query(ClassModel)
+            .filter(ClassModel.id_class.in_(list(guardian_ids)))
+            .order_by(ClassModel.name.asc())
+            .all()
+        )
+
+        # Kumpulkan semua user_id siswa di kelas perwalian
+        all_user_ids = set()
+        for c in classes:
+            for s in (c.students or []):
+                if s.user_id:
+                    all_user_ids.add(s.user_id)
+
+        user_roles_map = {}
+        if all_user_ids:
+            users = (
+                db.query(UserModel)
+                .filter(UserModel.id.in_(list(all_user_ids)))
+                .all()
+            )
+            for u in users:
+                user_roles_map[u.id] = [
+                    str(r.name).strip().lower() for r in (u.roles or []) if r.name
+                ]
+
+        result = []
+        for c in classes:
+            students_data = []
+            sorted_students = sorted(
+                list(c.students or []),
+                key=lambda s: f"{s.first_name or ''} {s.last_name or ''}".strip().upper(),
+            )
+            for s in sorted_students:
+                roles_list = user_roles_map.get(s.user_id, [])
+                students_data.append(
+                    {
+                        "id": s.id,
+                        "nis": s.nis or "-",
+                        "nisn": s.nisn or "-",
+                        "first_name": s.first_name or "",
+                        "last_name": s.last_name or "",
+                        "gender": s.gender,
+                        "email": s.email,
+                        "phone_number": s.phone_number,
+                        "profile_url": s.profile_url,
+                        "status": s.status,
+                        "roles": roles_list,
+                        "is_pengurus_kelas": "pengurus_kelas" in roles_list,
+                    }
+                )
+            result.append(
+                {
+                    "id_class": c.id_class,
+                    "name": c.name or f"Kelas {c.kelas or ''}".strip(),
+                    "kelas": c.kelas,
+                    "id_school_information": c.id_school_information,
+                    "periode": c.school_information.periode if c.school_information else "-",
+                    "major_name": c.major.name if c.major else "-",
+                    "total_students": len(students_data),
+                    "pengurus_count": sum(1 for st in students_data if st["is_pengurus_kelas"]),
+                    "students": students_data,
+                }
+            )
+        return result
+
+    def set_student_pengurus_kelas(
+        self,
+        db: Session,
+        id_class: str,
+        student_id: str,
+        is_pengurus_kelas: bool,
+        user_payload: dict,
+    ):
+        import uuid as _uuid
+        from domains.employee.employee_model import EmployeeModel
+        from domains.classes.class_model import class_student_association
+        from domains.student.student_model import StudentModel
+        from domains.users.user_model import UserModel
+        from domains.auth.role_model import RoleModel
+
+        user_id = str(user_payload.get("sub") or "")
+        emp = db.query(EmployeeModel).filter(EmployeeModel.user_id == user_id).first()
+        if not emp:
+            raise PermissionError("Data pegawai guru tidak ditemukan.")
+
+        guardian_ids = self._get_guardian_class_ids(db, emp.id)
+        if id_class not in guardian_ids:
+            raise PermissionError("Anda bukan wali kelas pada kelas ini.")
+
+        enrolled = db.execute(
+            class_student_association.select().where(
+                class_student_association.c.id_class == id_class,
+                class_student_association.c.id_student == student_id,
+            )
+        ).first()
+        if not enrolled:
+            raise ValueError("Siswa tidak terdaftar pada kelas perwalian Anda.")
+
+        student = db.query(StudentModel).filter(StudentModel.id == student_id).first()
+        if not student or not student.user_id:
+            raise ValueError("Akun user siswa tidak ditemukan.")
+
+        user = db.query(UserModel).filter(UserModel.id == student.user_id).first()
+        if not user:
+            raise ValueError("Akun user siswa tidak ditemukan.")
+
+        pk_role = db.query(RoleModel).filter(RoleModel.name == "pengurus_kelas").first()
+        if not pk_role:
+            pk_role = RoleModel(id=str(_uuid.uuid4()), name="pengurus_kelas")
+            db.add(pk_role)
+            db.flush()
+
+        current_role_names = {str(r.name).strip().lower() for r in (user.roles or []) if r.name}
+        if is_pengurus_kelas:
+            if "pengurus_kelas" not in current_role_names:
+                user.roles.append(pk_role)
+        else:
+            user.roles = [
+                r for r in (user.roles or []) if str(r.name).strip().lower() != "pengurus_kelas"
+            ]
+
+        db.commit()
+        db.refresh(user)
+        updated_roles = [str(r.name).strip().lower() for r in (user.roles or []) if r.name]
+        return {
+            "id_student": student.id,
+            "id_class": id_class,
+            "is_pengurus_kelas": "pengurus_kelas" in updated_roles,
+            "roles": updated_roles,
+        }
+

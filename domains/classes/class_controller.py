@@ -3,6 +3,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
+from domains.auth.auth_middleware import get_current_user_payload, require_roles
 from domains.classes.class_service import ClassService
 from domains.classes.dto.class_dto import (
     ClassCreate,
@@ -12,6 +13,7 @@ from domains.classes.dto.class_dto import (
     ClassDetailResponse,
     StudentSimpleResponse,
     AddStudentsToClassDTO,
+    SetPengurusKelasDTO,
 )
 
 
@@ -61,6 +63,56 @@ class ClassController(BaseController, prefix="/classes", tags=["Classes"]):
                     limit=pagination.limit,
                     message="Classes retrieved successfully",
                 )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get(
+            "/my-guardian-classes",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["guru", "teacher"]))],
+        )
+        def get_my_guardian_classes(
+            id_school_information: Optional[str] = Query(default=None),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = cls._service.get_my_guardian_classes(
+                    db, payload, id_school_information=id_school_information
+                )
+                return cls.handle_success(
+                    data=data,
+                    message="Daftar kelas perwalian berhasil dimuat",
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.put(
+            "/{id_class}/students/{student_id}/pengurus-kelas",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(["guru", "teacher"]))],
+        )
+        def set_student_pengurus_kelas(
+            id_class: str,
+            student_id: str,
+            data: SetPengurusKelasDTO,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                res = cls._service.set_student_pengurus_kelas(
+                    db, id_class, student_id, data.is_pengurus_kelas, payload
+                )
+                msg = (
+                    "Siswa berhasil ditetapkan sebagai Pengurus Kelas"
+                    if res["is_pengurus_kelas"]
+                    else "Status Pengurus Kelas siswa berhasil dicabut"
+                )
+                return cls.handle_success(data=res, message=msg)
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as error:
                 cls.handle_error(detail=str(error))
 

@@ -54,6 +54,10 @@ class AddStudentsToClassDTO(BaseModel):
     force_transfer: Optional[bool] = False
 
 
+class SetPengurusKelasDTO(BaseModel):
+    is_pengurus_kelas: bool
+
+
 class ClassBase(BaseModel):
     id_major: str
     id_class_guardian: Optional[str] = None

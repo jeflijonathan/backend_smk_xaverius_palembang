@@ -22,7 +22,7 @@ class UploadFileController(BaseController, prefix="/upload", tags=["Upload"]):
         @self.router.post("/", response_model=dict, status_code=status.HTTP_201_CREATED)
         async def upload_file(file: UploadFile = File(...), db: Session = Depends(get_db)):
             try:
-                allowed_extensions = {".jpg", ".jpeg", ".png", ".pdf", ".docx", ".doc", ".xls", ".xlsx", ".pptx", ".ppt", ".zip", ".rar"}
+                allowed_extensions = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".docx", ".doc", ".xls", ".xlsx", ".pptx", ".ppt", ".zip", ".rar"}
                 ext = os.path.splitext(file.filename)[1].lower()
                 if ext not in allowed_extensions:
                     return self.handle_error(

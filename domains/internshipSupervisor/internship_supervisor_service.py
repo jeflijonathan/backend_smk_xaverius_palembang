@@ -1220,6 +1220,25 @@ class InternshipSupervisorService:
         doc.save(buf)
         return buf.getvalue()
 
+    def export_attendance_pdf(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ):
+        """Export Presensi Kehadiran Peserta PKL dalam format PDF A4 Portrait."""
+        from domains.internshipSupervisor.pkl_logbook_pdf_exporter import (
+            generate_pkl_attendance_pdf_bytes,
+        )
+
+        sheet = self.get_attendance_sheet(db, id_registration, payload)
+        pdf_bytes = generate_pkl_attendance_pdf_bytes(sheet)
+        nama_peserta = sheet.get("nama_peserta") or id_registration[:8]
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in nama_peserta
+        ).strip("_") or id_registration[:8]
+        return pdf_bytes, f"Presensi_PKL_{safe_name}.pdf"
+
     # ─── Logbook Harian PKL (Geolokasi + Wajah + Liveness) ─────────────────────
 
     def _haversine_meters(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -1334,6 +1353,115 @@ class InternshipSupervisorService:
             ],
             "entries": [self._serialize_logbook(e) for e in entries],
         }
+
+    def export_logbook_pdf(
+        self,
+        db: Session,
+        id_registration: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ):
+        """Export Jurnal Kegiatan PKL (Form G) dalam format PDF A4 Portrait."""
+        from io import BytesIO
+        from domains.internshipSupervisor.pkl_logbook_pdf_exporter import (
+            generate_pkl_logbook_pdf_bytes,
+        )
+
+        InternshipLogbookModel.__table__.create(bind=db.get_bind(), checkfirst=True)
+        reg = (
+            db.query(InternshipRegistrationModel)
+            .filter(
+                InternshipRegistrationModel.id == id_registration,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not reg:
+            raise ValueError("Data registrasi PKL tidak ditemukan.")
+        self._assert_registration_access(db, reg, payload)
+        reg_info = self.serialize_registration(db, reg)
+
+        entries = (
+            db.query(InternshipLogbookModel)
+            .filter(InternshipLogbookModel.id_registration == id_registration)
+            .order_by(InternshipLogbookModel.entry_date.asc())
+            .all()
+        )
+        att_rows = (
+            db.query(InternshipAttendanceModel)
+            .filter(InternshipAttendanceModel.id_registration == id_registration)
+            .all()
+        )
+        att_by_date = {
+            a.attendance_date.isoformat(): a for a in att_rows if a.attendance_date
+        }
+
+        DAY_NAMES = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+        BULAN_SHORT = [
+            "", "Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+            "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+        ]
+
+        pdf_entries: List[Dict[str, Any]] = []
+        for idx, e in enumerate(entries, start=1):
+            d_obj = e.entry_date
+            if d_obj:
+                d_iso = d_obj.isoformat()
+                day_lbl = DAY_NAMES[d_obj.weekday()]
+                hari_tgl = f"{day_lbl}, {d_obj.day} {BULAN_SHORT[d_obj.month]} {d_obj.year}"
+            else:
+                d_iso = ""
+                hari_tgl = "-"
+
+            att = att_by_date.get(d_iso)
+            uraian = (e.activity_description or "").strip()
+            if not uraian and (e.attendance_status or "").lower() == "libur":
+                uraian = "Libur"
+
+            catatan = ""
+            if att and att.ket_tidak_hadir:
+                catatan = att.ket_tidak_hadir
+
+            pdf_entries.append(
+                {
+                    "no": idx,
+                    "hari_tanggal": hari_tgl,
+                    "uraian": uraian,
+                    "catatan": catatan,
+                    "paraf_signature": att.paraf_signature if att else None,
+                }
+            )
+
+        stu_info = reg_info.get("student") or {}
+        sup_info = reg_info.get("supervisor") or {}
+        guru_info = reg_info.get("guru_pembimbing") or {}
+
+        nama_peserta = stu_info.get("name") or "-"
+        tempat_pkl_1 = sup_info.get("nama_iduka") or "-"
+        pembimbing_iduka_1 = (
+            reg.pembimbing_iduka
+            or sup_info.get("pembimbing_iduka")
+            or sup_info.get("nama_pimpinan")
+            or "-"
+        )
+        guru_pembimbing_1 = (
+            guru_info.get("name")
+            or sup_info.get("guru_pembimbing_name")
+            or sup_info.get("nama_pembimbing_1")
+            or "-"
+        )
+
+        pdf_bytes = generate_pkl_logbook_pdf_bytes(
+            nama_peserta=nama_peserta,
+            tempat_pkl_1=tempat_pkl_1,
+            pembimbing_iduka_1=pembimbing_iduka_1,
+            guru_pembimbing_1=guru_pembimbing_1,
+            entries=pdf_entries,
+            footer_signature_b64=reg.footer_paraf_signature,
+        )
+        safe_student = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in nama_peserta
+        ).strip("_") or id_registration[:8]
+        return BytesIO(pdf_bytes), f"Jurnal_Kegiatan_PKL_{safe_student}.pdf"
 
     def create_logbook_entry(
         self,

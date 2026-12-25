@@ -662,8 +662,17 @@ class DailyAttendanceService:
                         i_cnt += 1
                     elif code == "ALPA":
                         a_cnt += 1
-                    if rec.notes and code != "HADIR":
-                        notes_list.append(f"Tgl {d_num}: {rec.notes}")
+                    if code != "HADIR":
+                        import html as _html
+                        status_label = {"SAKIT": "Sakit", "IZIN": "Izin", "ALPA": "Alpa"}.get(code, code.title())
+                        raw_note = _html.unescape(str(rec.notes or ""))
+                        raw_note = re.sub(r"<[^>]+>", " ", raw_note)
+                        raw_note = re.sub(r"\[\s*surat\s+izin\s*\]", "", raw_note, flags=re.IGNORECASE)
+                        clean_note = re.sub(r"\s+", " ", raw_note.replace("\xa0", " ")).strip(" -:")
+                        if clean_note:
+                            notes_list.append(f"Tgl {d_num} ({status_label}): {clean_note}")
+                        else:
+                            notes_list.append(f"Tgl {d_num} ({status_label})")
                 else:
                     day_statuses[str(d_num)] = None
 
@@ -2728,9 +2737,9 @@ class DailyAttendanceService:
             _set_hdr(table.rows[1].cells[35 + offset], lbl, 7.5)
 
         col_widths = (
-            [Inches(0.3), Inches(0.55), Inches(1.8), Inches(0.3)]
+            [Inches(0.3), Inches(0.55), Inches(1.45), Inches(0.3)]
             + [Inches(0.2)] * 31
-            + [Inches(0.24), Inches(0.24), Inches(0.24), Inches(0.3), Inches(0.8)]
+            + [Inches(0.24), Inches(0.24), Inches(0.24), Inches(0.3), Inches(1.15)]
         )
 
         total_s = 0
@@ -2770,7 +2779,7 @@ class DailyAttendanceService:
                 str(r_data["izin"]) if r_data.get("izin") else "",
                 str(r_data["alpa"]) if r_data.get("alpa") else "",
                 str(r_data["total_absent"]) if r_data.get("total_absent") else "",
-                str(r_data.get("ket") or ""),
+                str(r_data.get("ket") or "").replace("; ", "\n"),
             ])
 
             for c_idx, txt in enumerate(vals):

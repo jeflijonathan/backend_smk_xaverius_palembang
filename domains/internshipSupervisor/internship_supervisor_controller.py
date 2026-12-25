@@ -271,12 +271,36 @@ class InternshipSupervisorController(
             db: Session = Depends(get_db),
         ):
             try:
-                doc_bytes = _service.export_attendance_docx(db, id_registration, payload)
+                pdf_bytes, filename = _service.export_attendance_pdf(db, id_registration, payload)
                 return Response(
-                    content=doc_bytes,
-                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    content=pdf_bytes,
+                    media_type="application/pdf",
                     headers={
-                        "Content-Disposition": f'attachment; filename="Presensi_PKL_{id_registration[:8]}.docx"'
+                        "Content-Disposition": f'attachment; filename="{filename}"'
+                    },
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/attendances/export-pdf",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def export_pkl_attendance_pdf(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                pdf_bytes, filename = _service.export_attendance_pdf(db, id_registration, payload)
+                return Response(
+                    content=pdf_bytes,
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{filename}"'
                     },
                 )
             except ValueError as ve:
@@ -405,6 +429,32 @@ class InternshipSupervisorController(
                     data=data,
                     message="Riwayat logbook harian PKL berhasil dimuat",
                 )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/logbooks/export-pdf",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles([*PKL_REGISTRATION_ROLES, "siswa", "student"]))],
+        )
+        def export_logbook_pdf(
+            id_registration: str = Query(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf, filename = _service.export_logbook_pdf(db, id_registration, payload)
+                return Response(
+                    content=buf.getvalue(),
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{filename}"'
+                    },
+                )
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as err:

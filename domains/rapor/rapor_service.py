@@ -643,3 +643,448 @@ class RaporService:
         safe_cls = report["class_name"].replace(" ", "_").replace("/", "-")
         filename = f"Rapor_{safe_name}_{safe_cls}_{report['semester']}.pdf"
         return pdf_bytes, filename
+
+    @staticmethod
+    def _grade_predicate(score: Optional[float]) -> str:
+        if score is None:
+            return "-"
+        if score >= 90:
+            return "A (Sangat Baik)"
+        if score >= 80:
+            return "B (Baik)"
+        if score >= 75:
+            return "C (Cukup)"
+        return "D (Kurang)"
+
+    def _is_parent(self, payload: Dict[str, Any]) -> bool:
+        active = str(payload.get("active_role") or "").lower().strip()
+        if active:
+            return active in ("orang_tua", "parent")
+        roles = [str(r).lower().strip() for r in (payload.get("roles") or [])]
+        return any(r in ("orang_tua", "parent") for r in roles)
+
+    def _get_student_class_map(
+        self,
+        db: Session,
+        student_ids: List[str],
+    ) -> Dict[str, ClassModel]:
+        if not student_ids:
+            return {}
+        rows = (
+            db.query(class_student_association.c.id_student, ClassModel)
+            .join(ClassModel, ClassModel.id == class_student_association.c.id_class)
+            .options(joinedload(ClassModel.major))
+            .filter(
+                class_student_association.c.id_student.in_(student_ids),
+                ClassModel.deleted_at.is_(None),
+            )
+            .all()
+        )
+        cls_map: Dict[str, ClassModel] = {}
+        for sid, cls_obj in rows:
+            if sid not in cls_map:
+                cls_map[sid] = cls_obj
+        return cls_map
+
+    def get_transcript_students(
+        self,
+        db: Session,
+        user_payload: Dict[str, Any],
+        id_school_information: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if self._is_student(user_payload):
+            st = self._get_student(db, user_payload)
+            if not st:
+                return []
+            cls_map = self._get_student_class_map(db, [st.id])
+            cls_obj = cls_map.get(st.id)
+            return [{
+                "id": st.id,
+                "nis": st.nis or "-",
+                "nisn": st.nisn or "-",
+                "nama": f"{st.first_name} {st.last_name or ''}".strip(),
+                "kelas": cls_obj.name if cls_obj else "-",
+            }]
+
+        if self._is_parent(user_payload):
+            from domains.parent.parent_model import ParentModel
+
+            uid = str(user_payload.get("sub") or user_payload.get("user_id") or "").strip()
+            parent = (
+                db.query(ParentModel)
+                .options(joinedload(ParentModel.students))
+                .filter(ParentModel.user_id == uid, ParentModel.deleted_at.is_(None))
+                .first()
+            )
+            if not parent:
+                return []
+            active_students = [st for st in (parent.students or []) if st.deleted_at is None]
+            cls_map = self._get_student_class_map(db, [st.id for st in active_students])
+            return [
+                {
+                    "id": st.id,
+                    "nis": st.nis or "-",
+                    "nisn": st.nisn or "-",
+                    "nama": f"{st.first_name} {st.last_name or ''}".strip(),
+                    "kelas": cls_map[st.id].name if st.id in cls_map else "-",
+                }
+                for st in active_students
+            ]
+
+        q = (
+            db.query(StudentModel)
+            .filter(StudentModel.deleted_at.is_(None))
+        )
+        if not self._is_manager(user_payload):
+            active = str(user_payload.get("active_role") or "").lower().strip()
+            if active in ("wali_kelas", "walikelas"):
+                uid = str(user_payload.get("sub") or user_payload.get("user_id") or "").strip()
+                emp = self._get_employee(db, uid)
+                if emp:
+                    q = q.join(
+                        class_student_association,
+                        StudentModel.id == class_student_association.c.id_student,
+                    ).join(
+                        ClassModel,
+                        ClassModel.id == class_student_association.c.id_class,
+                    ).filter(
+                        or_(
+                            ClassModel.id_class_guardian == emp.id,
+                            ClassModel.details.any(ClassDetailModel.id_class_guardian == emp.id),
+                        )
+                    )
+
+        students = q.order_by(StudentModel.first_name.asc()).all()
+        unique_students = []
+        seen = set()
+        for st in students:
+            if st.id in seen:
+                continue
+            seen.add(st.id)
+            unique_students.append(st)
+        cls_map = self._get_student_class_map(db, [st.id for st in unique_students])
+        return [
+            {
+                "id": st.id,
+                "nis": st.nis or "-",
+                "nisn": st.nisn or "-",
+                "nama": f"{st.first_name} {st.last_name or ''}".strip(),
+                "kelas": cls_map[st.id].name if st.id in cls_map else "-",
+            }
+            for st in unique_students
+        ]
+
+    def get_student_transcript(
+        self,
+        db: Session,
+        user_payload: Dict[str, Any],
+        id_student: Optional[str] = None,
+        id_school_information: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from domains.internshipSupervisor.internship_supervisor_model import (
+            InternshipGradeModel,
+            InternshipRegistrationModel,
+        )
+
+        # Resolve target student
+        if self._is_student(user_payload):
+            st = self._get_student(db, user_payload)
+        elif self._is_parent(user_payload):
+            allowed = self.get_transcript_students(db, user_payload)
+            allowed_ids = {a["id"] for a in allowed}
+            target_id = id_student if (id_student and id_student in allowed_ids) else (allowed[0]["id"] if allowed else None)
+            st = (
+                db.query(StudentModel)
+                .filter(StudentModel.id == target_id, StudentModel.deleted_at.is_(None))
+                .first()
+                if target_id
+                else None
+            )
+        else:
+            target_id = id_student
+            if not target_id:
+                cand = self.get_transcript_students(db, user_payload)
+                target_id = cand[0]["id"] if cand else None
+            st = (
+                db.query(StudentModel)
+                .filter(StudentModel.id == target_id, StudentModel.deleted_at.is_(None))
+                .first()
+                if target_id
+                else None
+            )
+
+        if not st:
+            raise ValueError("Data siswa tidak ditemukan.")
+
+        school_infos = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.deleted_at.is_(None))
+            .order_by(SchoolInformationModel.periode.desc())
+            .all()
+        )
+        si_map = {s.id: s for s in school_infos}
+        school_years_list = [
+            {
+                "id_school_information": s.id,
+                "periode": s.periode or s.name_school or "-",
+                "name_school": s.name_school or "-",
+                "status": bool(s.status),
+            }
+            for s in school_infos
+        ]
+
+        filter_si = (
+            id_school_information
+            if id_school_information and id_school_information.upper() != "ALL"
+            else None
+        )
+
+        # 1. Academic scores (StudentAcademicScoreModel + LearningObjectiveModel + SchoolSubjectModel)
+        score_q = (
+            db.query(StudentAcademicScoreModel, LearningObjectiveModel, SchoolSubjectModel, CategorySubjectModel)
+            .join(LearningObjectiveModel, LearningObjectiveModel.id == StudentAcademicScoreModel.id_tp)
+            .join(SchoolSubjectModel, SchoolSubjectModel.id == LearningObjectiveModel.id_mapel)
+            .outerjoin(CategorySubjectModel, CategorySubjectModel.id == SchoolSubjectModel.id_category_subject)
+            .filter(
+                StudentAcademicScoreModel.id_student == st.id,
+                StudentAcademicScoreModel.deleted_at.is_(None),
+                LearningObjectiveModel.deleted_at.is_(None),
+            )
+        )
+        if filter_si:
+            score_q = score_q.filter(LearningObjectiveModel.id_school_information == filter_si)
+        score_rows = score_q.all()
+
+        # Group scores by (id_school_information, id_subject)
+        subj_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for sc, tp, subj, cat in score_rows:
+            if sc.score is None:
+                continue
+            si_id = tp.id_school_information
+            per_si = subj_acc.setdefault(si_id, {})
+            entry = per_si.setdefault(subj.id, {
+                "id_subject": subj.id,
+                "kode_mapel": subj.code_subject or "-",
+                "nama_mapel": subj.name or "-",
+                "kategori": cat.name if cat else "Umum",
+                "scores_ganjil": [],
+                "scores_genap": [],
+                "scores_all": [],
+                "tp_scores": {},
+                "deskripsi": "",
+            })
+            val = float(sc.score)
+            entry["scores_all"].append(val)
+            tp_bucket = entry["tp_scores"].setdefault(tp.id, {"name": tp.name or "", "vals": []})
+            tp_bucket["vals"].append(val)
+            cat_tp = (tp.category or "").lower()
+            if "genap" in cat_tp:
+                entry["scores_genap"].append(val)
+            else:
+                entry["scores_ganjil"].append(val)
+
+        # Also merge RaporSiswaModel + RaporDetailMapelModel if present
+        rapor_q = (
+            db.query(RaporDetailMapelModel, RaporSiswaModel, SchoolSubjectModel, CategorySubjectModel)
+            .join(RaporSiswaModel, RaporSiswaModel.id == RaporDetailMapelModel.rapor_id)
+            .join(SchoolSubjectModel, SchoolSubjectModel.id == RaporDetailMapelModel.mapel_id)
+            .outerjoin(CategorySubjectModel, CategorySubjectModel.id == SchoolSubjectModel.id_category_subject)
+            .filter(
+                RaporSiswaModel.siswa_id == st.id,
+                RaporSiswaModel.deleted_at.is_(None),
+                RaporDetailMapelModel.deleted_at.is_(None),
+            )
+        )
+        if filter_si:
+            rapor_q = rapor_q.filter(RaporSiswaModel.periode_id == filter_si)
+        for det, rap, subj, cat in rapor_q.all():
+            si_id = rap.periode_id
+            per_si = subj_acc.setdefault(si_id, {})
+            entry = per_si.setdefault(subj.id, {
+                "id_subject": subj.id,
+                "kode_mapel": subj.code_subject or "-",
+                "nama_mapel": subj.name or "-",
+                "kategori": cat.name if cat else "Umum",
+                "scores_ganjil": [],
+                "scores_genap": [],
+                "scores_all": [],
+                "deskripsi": det.deskripsi_capaian or "",
+            })
+            if det.semester_ganjil is not None and not entry["scores_ganjil"]:
+                entry["scores_ganjil"].append(float(det.semester_ganjil))
+            if det.semester_genap is not None and not entry["scores_genap"]:
+                entry["scores_genap"].append(float(det.semester_genap))
+            if det.nilai_akhir_mapel is not None and not entry["scores_all"]:
+                entry["scores_all"].append(float(det.nilai_akhir_mapel))
+            if det.deskripsi_capaian:
+                entry["deskripsi"] = det.deskripsi_capaian
+
+        # 2. Extracurricular grades per year
+        ekstra_q = (
+            db.query(ExtracurricularGradeModel, ExtracurricularParticipantModel, ExtracurricularModel)
+            .join(ExtracurricularParticipantModel, ExtracurricularParticipantModel.id == ExtracurricularGradeModel.id_participant)
+            .join(ExtracurricularModel, ExtracurricularModel.id == ExtracurricularParticipantModel.id_extracurricular)
+            .filter(
+                ExtracurricularParticipantModel.id_student == st.id,
+                ExtracurricularParticipantModel.deleted_at.is_(None),
+                ExtracurricularGradeModel.deleted_at.is_(None),
+            )
+        )
+        if filter_si:
+            ekstra_q = ekstra_q.filter(ExtracurricularModel.id_school_information == filter_si)
+        ekstra_by_si: Dict[str, List[Dict[str, Any]]] = {}
+        for grd, part, eks in ekstra_q.all():
+            ekstra_by_si.setdefault(eks.id_school_information, []).append({
+                "nama_ekstra": eks.nama_ekstra,
+                "semester": eks.semester or "-",
+                "predikat": grd.predikat or "-",
+                "deskripsi": grd.deskripsi or "-",
+            })
+
+        # 3. PKL grades per year
+        pkl_q = (
+            db.query(InternshipRegistrationModel)
+            .options(joinedload(InternshipRegistrationModel.supervisor))
+            .filter(
+                InternshipRegistrationModel.id_student == st.id,
+                InternshipRegistrationModel.deleted_at.is_(None),
+            )
+        )
+        if filter_si:
+            pkl_q = pkl_q.filter(InternshipRegistrationModel.id_school_information == filter_si)
+        pkl_by_si: Dict[str, List[Dict[str, Any]]] = {}
+        for reg in pkl_q.all():
+            grd = (
+                db.query(InternshipGradeModel)
+                .filter(
+                    InternshipGradeModel.id_registration == reg.id,
+                    InternshipGradeModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            avg_pkl = None
+            if grd and grd.items_json:
+                try:
+                    items = json.loads(grd.items_json)
+                    vals = []
+                    for tp in items:
+                        if tp.get("score") is not None:
+                            vals.append(float(tp["score"]))
+                        else:
+                            sub_vals = [float(s["score"]) for s in (tp.get("sub_items") or []) if s.get("score") is not None]
+                            if sub_vals:
+                                vals.append(sum(sub_vals) / len(sub_vals))
+                    if vals:
+                        avg_pkl = round(sum(vals) / len(vals), 2)
+                except Exception:
+                    pass
+            pkl_by_si.setdefault(reg.id_school_information, []).append({
+                "tempat_pkl": reg.supervisor.nama_iduka if reg.supervisor else "-",
+                "start_date": str(reg.start_date) if reg.start_date else "-",
+                "end_date": str(reg.end_date) if reg.end_date else "-",
+                "nilai_akhir": avg_pkl,
+                "predikat": self._grade_predicate(avg_pkl),
+                "catatan": grd.notes if grd and grd.notes else "-",
+            })
+
+        # Determine which school years to include
+        year_ids = set(subj_acc.keys()) | set(ekstra_by_si.keys()) | set(pkl_by_si.keys())
+        if filter_si:
+            year_ids = {filter_si}
+        elif not year_ids and school_infos:
+            year_ids = {school_infos[0].id}
+
+        ordered_year_ids = [s.id for s in school_infos if s.id in year_ids]
+        for yid in year_ids:
+            if yid not in ordered_year_ids:
+                ordered_year_ids.append(yid)
+
+        transcript_by_year = []
+        all_subject_averages = []
+        total_mk_count = 0
+
+        for yid in ordered_year_ids:
+            si_obj = si_map.get(yid)
+            raw_subjs = list((subj_acc.get(yid) or {}).values())
+            raw_subjs.sort(key=lambda x: (x["kategori"], x["nama_mapel"]))
+
+            subjects_out = []
+            year_scores = []
+            for idx, item in enumerate(raw_subjs, start=1):
+                g_avg = round(sum(item["scores_ganjil"]) / len(item["scores_ganjil"]), 2) if item["scores_ganjil"] else None
+                gn_avg = round(sum(item["scores_genap"]) / len(item["scores_genap"]), 2) if item["scores_genap"] else None
+                akhir = round(sum(item["scores_all"]) / len(item["scores_all"]), 2) if item["scores_all"] else None
+                if akhir is not None:
+                    year_scores.append(akhir)
+                    all_subject_averages.append(akhir)
+                desc_text = (item.get("deskripsi") or "").strip()
+                if not desc_text:
+                    tp_avgs = []
+                    for tb in (item.get("tp_scores") or {}).values():
+                        if tb["vals"] and tb["name"]:
+                            tp_avgs.append((tb["name"], sum(tb["vals"]) / len(tb["vals"])))
+                    if tp_avgs:
+                        tp_avgs.sort(key=lambda x: x[1], reverse=True)
+                        best_name, best_sc = tp_avgs[0]
+                        low_name, low_sc = tp_avgs[-1]
+                        lines = []
+                        if len(tp_avgs) == 1:
+                            if best_sc >= 75:
+                                lines.append(build_kelebihan_text(best_name, best_sc))
+                            else:
+                                lines.append(build_kekurangan_text(best_name, best_sc))
+                        else:
+                            lines.append(build_kelebihan_text(best_name, best_sc))
+                            lines.append(build_kekurangan_text(low_name, low_sc))
+                        desc_text = "\n".join(lines)
+                subjects_out.append({
+                    "no": idx,
+                    "kode_mapel": item["kode_mapel"],
+                    "nama_mapel": item["nama_mapel"],
+                    "kategori": item["kategori"],
+                    "nilai_ganjil": g_avg,
+                    "nilai_genap": gn_avg,
+                    "nilai_akhir": akhir,
+                    "predikat": self._grade_predicate(akhir),
+                    "deskripsi": desc_text or "-",
+                })
+            total_mk_count += len(subjects_out)
+            year_avg = round(sum(year_scores) / len(year_scores), 2) if year_scores else None
+
+            transcript_by_year.append({
+                "id_school_information": yid,
+                "periode": si_obj.periode if si_obj and si_obj.periode else "-",
+                "name_school": si_obj.name_school if si_obj and si_obj.name_school else "SMK Xaverius Palembang",
+                "subjects": subjects_out,
+                "extracurriculars": ekstra_by_si.get(yid, []),
+                "pkl": pkl_by_si.get(yid, []),
+                "summary": {
+                    "total_mk": len(subjects_out),
+                    "rata_rata_mk": year_avg,
+                    "predikat_rata_rata": self._grade_predicate(year_avg),
+                },
+            })
+
+        cls_map = self._get_student_class_map(db, [st.id])
+        cls_obj = cls_map.get(st.id)
+        overall_avg = round(sum(all_subject_averages) / len(all_subject_averages), 2) if all_subject_averages else None
+
+        return {
+            "student": {
+                "id": st.id,
+                "nama": f"{st.first_name} {st.last_name or ''}".strip(),
+                "nis": st.nis or "-",
+                "nisn": st.nisn or "-",
+                "kelas": cls_obj.name if cls_obj else "-",
+                "jurusan": cls_obj.major.name if cls_obj and getattr(cls_obj, "major", None) else "-",
+            },
+            "school_years": school_years_list,
+            "selected_school_information": filter_si or "ALL",
+            "transcript_by_year": transcript_by_year,
+            "overall_summary": {
+                "total_tahun_ajaran": len(transcript_by_year),
+                "total_mk": total_mk_count,
+                "rata_rata_keseluruhan": overall_avg,
+                "predikat_keseluruhan": self._grade_predicate(overall_avg),
+            },
+        }

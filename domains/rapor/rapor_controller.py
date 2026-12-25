@@ -21,6 +21,15 @@ RAPOR_ROLES = [
     "superadmin",
 ]
 RAPOR_VIEW_ROLES = [*RAPOR_ROLES, "siswa", "student"]
+TRANSCRIPT_VIEW_ROLES = [
+    *RAPOR_VIEW_ROLES,
+    "tu",
+    "kaprodi",
+    "kesiswaan",
+    "pembimbing_konseling",
+    "orang_tua",
+    "parent",
+]
 
 
 class RaporController(BaseController, prefix="/rapor", tags=["Rapor"]):
@@ -107,6 +116,43 @@ class RaporController(BaseController, prefix="/rapor", tags=["Rapor"]):
                 )
             except PermissionError as pe:
                 cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/transcript/students",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(TRANSCRIPT_VIEW_ROLES))],
+        )
+        def get_transcript_students(
+            id_school_information: Optional[str] = Query(None),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_transcript_students(db, payload, id_school_information)
+                return cls.handle_success(data=data, message="Daftar siswa transkrip berhasil dimuat")
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/transcript",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(TRANSCRIPT_VIEW_ROLES))],
+        )
+        def get_student_transcript(
+            id_student: Optional[str] = Query(None),
+            id_school_information: Optional[str] = Query(None),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                data = _service.get_student_transcript(
+                    db, payload, id_student=id_student, id_school_information=id_school_information
+                )
+                return cls.handle_success(data=data, message="Transkrip nilai siswa berhasil dimuat")
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
             except Exception as err:

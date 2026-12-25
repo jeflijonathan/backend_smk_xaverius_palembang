@@ -373,6 +373,32 @@ class ExtracurricularController(
                 cls.handle_error(detail=str(err))
 
         @cls.router.get(
+            "/{id_extracurricular}/grades/export-excel",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def export_grades_excel(
+            id_extracurricular: str,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf, filename = _service.export_grades_excel(
+                    db, id_extracurricular, payload
+                )
+                return StreamingResponse(
+                    buf,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
             "/{id_extracurricular}/attendance/meetings",
             status_code=status.HTTP_200_OK,
             dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
@@ -466,10 +492,34 @@ class ExtracurricularController(
             db: Session = Depends(get_db),
         ):
             try:
-                buf, filename = _service.export_buku_kemajuan_excel(db, id_extracurricular, payload)
+                buf, filename = _service.export_buku_kemajuan_pdf(db, id_extracurricular, payload)
                 return StreamingResponse(
                     buf,
-                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except PermissionError as pe:
+                cls.handle_error(detail=str(pe), status_code=status.HTTP_403_FORBIDDEN)
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as err:
+                cls.handle_error(detail=str(err))
+
+        @cls.router.get(
+            "/{id_extracurricular}/attendance/export-kehadiran",
+            status_code=status.HTTP_200_OK,
+            dependencies=[Depends(require_roles(COACH_AND_CURRICULUM_ROLES))],
+        )
+        def export_kehadiran_pdf(
+            id_extracurricular: str,
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf, filename = _service.export_kehadiran_pdf(db, id_extracurricular, payload)
+                return StreamingResponse(
+                    buf,
+                    media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'},
                 )
             except PermissionError as pe:

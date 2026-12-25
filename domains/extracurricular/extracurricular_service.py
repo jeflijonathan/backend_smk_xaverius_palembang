@@ -16,6 +16,7 @@ from domains.extracurricular.dto.extracurricular_schema import (
 )
 from domains.schedule.schedule_model import CategoryExtraModel, ScheduleClassExtraModel
 from domains.schoolInformation.school_information_model import SchoolInformationModel
+from domains.classes.class_model import ClassModel, class_student_association
 
 
 PREDIKAT_LABELS = {
@@ -146,6 +147,97 @@ class ExtracurricularService:
             "updated_at": str(extra.updated_at) if extra.updated_at else None,
         }
 
+    def _get_student_allowed_categories_by_school_info(
+        self,
+        db: Session,
+        student_id: str,
+        school_info_ids: set,
+    ) -> Dict[str, Optional[tuple]]:
+        """
+        Return mapping id_school_information -> (allowed_cat_ids, allowed_cat_names)
+        berdasarkan jadwal ekstra kelas siswa pada tabel `schedule_class_extras`.
+        Jika suatu periode belum memiliki konfigurasi `schedule_class_extras` sama sekali,
+        nilainya None (tidak dibatasi).
+        """
+        if not school_info_ids:
+            return {}
+
+        student_classes = (
+            db.query(ClassModel)
+            .join(
+                class_student_association,
+                class_student_association.c.id_class == ClassModel.id_class,
+            )
+            .filter(class_student_association.c.id_student == student_id)
+            .all()
+        )
+
+        allowed_map: Dict[str, Optional[tuple]] = {}
+        for si_id in school_info_ids:
+            if not si_id:
+                continue
+            all_si_rows = (
+                db.query(ScheduleClassExtraModel)
+                .filter(
+                    ScheduleClassExtraModel.id_school_information == si_id,
+                    ScheduleClassExtraModel.status == True,
+                )
+                .all()
+            )
+            if not all_si_rows:
+                allowed_map[si_id] = None
+                continue
+
+            if not student_classes:
+                allowed_map[si_id] = (set(), set())
+                continue
+
+            si_classes = [
+                c for c in student_classes if c.id_school_information == si_id
+            ]
+            target_classes = si_classes if si_classes else student_classes
+
+            target_class_ids = {c.id_class for c in target_classes if c.id_class}
+            target_class_names = {
+                (c.name or "").strip().upper()
+                for c in target_classes
+                if (c.name or "").strip()
+            }
+
+            allowed_cat_ids = set()
+            allowed_cat_names = set()
+            for row in all_si_rows:
+                row_cname = (row.class_name or "").strip().upper()
+                if (row.id_class and row.id_class in target_class_ids) or (
+                    row_cname and row_cname in target_class_names
+                ):
+                    if row.id_category_extra:
+                        allowed_cat_ids.add(row.id_category_extra)
+                    if row.extra_name and row.extra_name.strip():
+                        allowed_cat_names.add(row.extra_name.strip().upper())
+
+            allowed_map[si_id] = (allowed_cat_ids, allowed_cat_names)
+
+        return allowed_map
+
+    def _is_extra_allowed_for_student(
+        self,
+        extra: ExtracurricularModel,
+        allowed_map: Dict[str, Optional[tuple]],
+    ) -> bool:
+        allowed = allowed_map.get(extra.id_school_information)
+        if allowed is None:
+            return True
+        allowed_cat_ids, allowed_cat_names = allowed
+        if extra.id_category_extra and extra.id_category_extra in allowed_cat_ids:
+            return True
+        cat_name = (
+            extra.category_extra.name if extra.category_extra else ""
+        ).strip().upper()
+        if cat_name and cat_name in allowed_cat_names:
+            return True
+        return False
+
     def list_extracurriculars(
         self,
         db: Session,
@@ -178,6 +270,26 @@ class ExtracurricularService:
             coach_employee_id=coach_emp_id,
             search=search,
         )
+
+        if student_id and (self._is_student(user_payload) or for_registration):
+            si_ids = {
+                r.id_school_information for r in records if r.id_school_information
+            }
+            allowed_map = self._get_student_allowed_categories_by_school_info(
+                db, student_id, si_ids
+            )
+            filtered_records = []
+            for r in records:
+                part = self.repo.find_participant_record(
+                    db, r.id_extracurricular, student_id
+                )
+                is_already_active = bool(part and part.status == "aktif")
+                if is_already_active or self._is_extra_allowed_for_student(
+                    r, allowed_map
+                ):
+                    filtered_records.append(r)
+            records = filtered_records
+
         return [self._serialize_extra(db, r, student_id=student_id) for r in records]
 
     def create_extracurricular(
@@ -300,6 +412,14 @@ class ExtracurricularService:
             if extra.status != "aktif":
                 raise ValueError(
                     "Pendaftaran ditolak: ekstrakurikuler sedang tidak aktif."
+                )
+
+            allowed_map = self._get_student_allowed_categories_by_school_info(
+                db, student.id, {extra.id_school_information}
+            )
+            if not self._is_extra_allowed_for_student(extra, allowed_map):
+                raise ValueError(
+                    "Pendaftaran ditolak: jenis ekstrakurikuler ini tidak dijadwalkan untuk kelas Anda."
                 )
 
             existing = self.repo.find_participant_record(
@@ -1632,3 +1752,445 @@ class ExtracurricularService:
         buf.seek(0)
         safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in extra.nama_ekstra)
         return buf, f"Buku_Kemajuan_Ekstra_{safe_name}.xlsx"
+
+    def export_grades_excel(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        user_payload: Dict[str, Any],
+    ):
+        """Export Daftar Nilai Ekstrakurikuler dalam format Excel (.xlsx)."""
+        from io import BytesIO
+        from datetime import date as _date
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        parts = self.repo.find_participants(db, id_extracurricular)
+        active_parts = [p for p in parts if p.status == "aktif" and p.student]
+
+        # Ambil nama kelas tiap siswa via class_student_association
+        student_ids = [p.id_student for p in active_parts]
+        student_class_map: Dict[str, str] = {}
+        if student_ids:
+            cls_rows = (
+                db.query(
+                    class_student_association.c.id_student,
+                    ClassModel.name,
+                    ClassModel.kelas,
+                    ClassModel.id_school_information,
+                )
+                .join(
+                    ClassModel,
+                    ClassModel.id_class == class_student_association.c.id_class,
+                )
+                .filter(class_student_association.c.id_student.in_(student_ids))
+                .all()
+            )
+            # Prioritaskan kelas pada tahun ajaran yang sama dengan ekstra
+            for sid, cname, ckelas, c_si in cls_rows:
+                label = (cname or ckelas or "").strip()
+                if not label:
+                    continue
+                if c_si == extra.id_school_information or sid not in student_class_map:
+                    student_class_map[sid] = label
+
+        # Urutkan berdasarkan kelas lalu nama siswa
+        active_parts.sort(
+            key=lambda p: (
+                student_class_map.get(p.id_student, "").upper(),
+                f"{p.student.first_name or ''} {p.student.last_name or ''}".strip().upper(),
+            )
+        )
+
+        # Nama Guru Pendamping / Pembina
+        coach_names = []
+        for c in (extra.coaches or []):
+            emp = getattr(c, "employee", None)
+            if emp:
+                nm = (
+                    getattr(emp, "formatted_name", None)
+                    or f"{emp.first_name or ''} {emp.last_name or ''}".strip()
+                )
+                if nm:
+                    coach_names.append(nm)
+        pembina_label = ", ".join(coach_names) if coach_names else "_________________________"
+
+        BULAN_ID = [
+            "",
+            "Januari",
+            "Februari",
+            "Maret",
+            "April",
+            "Mei",
+            "Juni",
+            "Juli",
+            "Agustus",
+            "September",
+            "Oktober",
+            "November",
+            "Desember",
+        ]
+        today = _date.today()
+        tanggal_str = f"{today.day} {BULAN_ID[today.month]} {today.year}"
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Daftar Nilai Ekstrakurikuler"
+
+        thin = Side(border_style="thin", color="000000")
+        border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        cyan_fill = PatternFill(start_color="00FFFF", end_color="00FFFF", fill_type="solid")
+        gray_fill = PatternFill(start_color="C0C0C0", end_color="C0C0C0", fill_type="solid")
+        yellow_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+
+        title_font = Font(name="Arial", bold=True, size=14)
+        header_font = Font(name="Times New Roman", bold=True, size=11)
+        num_font = Font(name="Times New Roman", italic=True, size=10)
+        data_font = Font(name="Times New Roman", size=11)
+        sig_font = Font(name="Arial", bold=True, size=11)
+
+        center_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        left_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+        # Row 1: Judul
+        ws.merge_cells("A1:E1")
+        title_cell = ws["A1"]
+        title_cell.value = "DAFTAR NILAI EKSTRAKURIKULER"
+        title_cell.font = title_font
+        title_cell.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 24
+        ws.row_dimensions[2].height = 14
+
+        # Rows 3-5: Header kolom (Cyan)
+        headers = [
+            (1, "NO"),
+            (2, "NAMA SISWA"),
+            (3, "KELAS"),
+            (4, "NAMA EKSTRAKURIKULER"),
+            (5, "Deskripsi Nilai Ekstrakurikuler"),
+        ]
+        for col_idx, label in headers:
+            ws.merge_cells(start_row=3, start_column=col_idx, end_row=5, end_column=col_idx)
+            c = ws.cell(row=3, column=col_idx, value=label)
+            c.font = header_font
+            c.alignment = center_align
+            c.fill = cyan_fill
+            for rr in range(3, 6):
+                ws.cell(row=rr, column=col_idx).border = border_all
+                ws.cell(row=rr, column=col_idx).fill = cyan_fill
+
+        ws.row_dimensions[3].height = 16
+        ws.row_dimensions[4].height = 16
+        ws.row_dimensions[5].height = 16
+
+        # Row 6: Nomor kolom 1..5 (Abu-abu, italic)
+        for col_idx in range(1, 6):
+            c = ws.cell(row=6, column=col_idx, value=col_idx)
+            c.font = num_font
+            c.alignment = center_align
+            c.fill = gray_fill
+            c.border = border_all
+        ws.row_dimensions[6].height = 18
+
+        # Row 7+: Data siswa (Kuning)
+        curr_row = 7
+        for idx, p in enumerate(active_parts, start=1):
+            st = p.student
+            stu_name = f"{st.first_name or ''} {st.last_name or ''}".strip() or "-"
+            kelas_name = student_class_map.get(p.id_student, "-")
+            grade = p.grades[0] if p.grades else None
+            deskripsi = (grade.deskripsi if grade and grade.deskripsi else "-")
+
+            row_vals = [
+                idx,
+                stu_name,
+                kelas_name,
+                extra.nama_ekstra,
+                deskripsi,
+            ]
+            for col_i, val in enumerate(row_vals, start=1):
+                cell = ws.cell(row=curr_row, column=col_i, value=val)
+                cell.font = data_font
+                cell.fill = yellow_fill
+                cell.border = border_all
+                cell.alignment = center_align if col_i in (1, 3, 4) else left_align
+
+            est_lines = max(2, (len(deskripsi) // 58) + 1)
+            ws.row_dimensions[curr_row].height = max(36, est_lines * 16)
+            curr_row += 1
+
+        if not active_parts:
+            ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=5)
+            empty_cell = ws.cell(row=curr_row, column=1, value="Belum ada data peserta aktif.")
+            empty_cell.font = data_font
+            empty_cell.alignment = center_align
+            for cc in range(1, 6):
+                ws.cell(row=curr_row, column=cc).border = border_all
+            ws.row_dimensions[curr_row].height = 24
+            curr_row += 1
+
+        # Footer tanda tangan di kolom E
+        sig_row = curr_row + 2
+        c_date = ws.cell(row=sig_row, column=5, value=f"Palembang, {tanggal_str}")
+        c_date.font = sig_font
+        c_date.alignment = Alignment(horizontal="left", vertical="center")
+
+        c_role = ws.cell(row=sig_row + 1, column=5, value="Guru Pendamping,")
+        c_role.font = sig_font
+        c_role.alignment = Alignment(horizontal="left", vertical="center")
+
+        c_name = ws.cell(row=sig_row + 5, column=5, value=pembina_label)
+        c_name.font = sig_font
+        c_name.alignment = Alignment(horizontal="left", vertical="center")
+
+        # Lebar kolom
+        col_widths = [6, 28, 14, 26, 68]
+        for idx, w in enumerate(col_widths, start=1):
+            ws.column_dimensions[get_column_letter(idx)].width = w
+
+        buf = BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in extra.nama_ekstra)
+        return buf, f"Daftar_Nilai_Ekstrakurikuler_{safe_name}.xlsx"
+
+    def _get_student_class_map(
+        self,
+        db: Session,
+        student_ids: List[str],
+        preferred_school_info_id: Optional[str] = None,
+    ) -> Dict[str, str]:
+        result: Dict[str, str] = {}
+        if not student_ids:
+            return result
+        cls_rows = (
+            db.query(
+                class_student_association.c.id_student,
+                ClassModel.name,
+                ClassModel.kelas,
+                ClassModel.id_school_information,
+            )
+            .join(
+                ClassModel,
+                ClassModel.id_class == class_student_association.c.id_class,
+            )
+            .filter(class_student_association.c.id_student.in_(student_ids))
+            .all()
+        )
+        for sid, cname, ckelas, c_si in cls_rows:
+            label = (cname or ckelas or "").strip()
+            if not label:
+                continue
+            if (preferred_school_info_id and c_si == preferred_school_info_id) or sid not in result:
+                result[sid] = label
+        return result
+
+    def export_buku_kemajuan_pdf(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        user_payload: Dict[str, Any],
+    ):
+        """Export Buku Kemajuan Ekstra dalam format PDF A4 Landscape."""
+        from io import BytesIO
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+        from domains.extracurricular.extracurricular_pdf_exporter import (
+            generate_buku_kemajuan_pdf_bytes,
+        )
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        meetings_payload = self.get_attendance_meetings(db, id_extracurricular, user_payload)
+        all_meetings = meetings_payload.get("meetings", [])
+
+        att_rows = (
+            db.query(ExtracurricularAttendanceModel)
+            .filter(ExtracurricularAttendanceModel.id_extracurricular == id_extracurricular)
+            .all()
+        )
+        att_by_date: Dict[str, List[ExtracurricularAttendanceModel]] = {}
+        for a in att_rows:
+            d_str = a.meeting_date.isoformat() if a.meeting_date else ""
+            att_by_date.setdefault(d_str, []).append(a)
+
+        active_parts = [p for p in (extra.participants or []) if p.status == "aktif" and p.student]
+        class_map = self._get_student_class_map(
+            db, [p.id_student for p in active_parts], extra.id_school_information
+        )
+        kelas_label = ", ".join(sorted(set(class_map.values()))) if class_map else "-"
+
+        coach_names = []
+        for c in (extra.coaches or []):
+            emp = getattr(c, "employee", None)
+            if emp:
+                nm = (
+                    getattr(emp, "formatted_name", None)
+                    or f"{emp.first_name or ''} {emp.last_name or ''}".strip()
+                )
+                if nm:
+                    coach_names.append(nm)
+        pembina_label = ", ".join(coach_names) if coach_names else "-"
+
+        si = getattr(extra, "school_information", None)
+        periode_label = si.periode if si and getattr(si, "periode", None) else "-"
+
+        export_meetings = [m for m in all_meetings if m.get("is_recorded") or m.get("agenda")]
+        pdf_rows: List[Dict[str, Any]] = []
+        for idx, m in enumerate(export_meetings, start=1):
+            d_str = m.get("date", "")
+            recs = att_by_date.get(d_str, [])
+            hadir_cnt = sum(1 for r in recs if r.status == "HADIR")
+            absent_recs = [r for r in recs if r.status in ("SAKIT", "IZIN", "ALPA")]
+            tidak_hadir_cnt = len(absent_recs)
+
+            absent_names = []
+            for r in absent_recs:
+                st = getattr(r, "student", None)
+                st_name = f"{st.first_name} {st.last_name or ''}".strip() if st else r.id_student
+                absent_names.append(f"{st_name} ({r.status[0]})")
+
+            pdf_rows.append(
+                {
+                    "no": idx,
+                    "hari_tanggal": f"{m.get('day', '')}, {d_str}".strip(", "),
+                    "materi": m.get("agenda") or "-",
+                    "kelas": kelas_label,
+                    "hadir": str(hadir_cnt) if recs else "",
+                    "tidak_hadir": str(tidak_hadir_cnt) if recs else "",
+                    "siswa_tidak_hadir": ", ".join(absent_names) if absent_names else ("-" if recs else ""),
+                    "pembina": pembina_label,
+                }
+            )
+
+        pdf_bytes = generate_buku_kemajuan_pdf_bytes(
+            nama_ekstra=extra.nama_ekstra,
+            periode=periode_label,
+            pembina_label=pembina_label,
+            rows=pdf_rows,
+        )
+        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in extra.nama_ekstra)
+        return BytesIO(pdf_bytes), f"Buku_Kemajuan_Ekstra_{safe_name}.pdf"
+
+    def export_kehadiran_pdf(
+        self,
+        db: Session,
+        id_extracurricular: str,
+        user_payload: Dict[str, Any],
+    ):
+        """Export Daftar Kehadiran Ekstrakurikuler dalam format PDF A4 Landscape."""
+        from io import BytesIO
+        from datetime import datetime as _dt
+        from domains.extracurricular.extracurricular_model import ExtracurricularAttendanceModel
+        from domains.extracurricular.extracurricular_pdf_exporter import (
+            generate_kehadiran_ekstra_pdf_bytes,
+        )
+
+        self._assert_coach_or_curriculum(db, id_extracurricular, user_payload)
+        extra = self.repo.find_by_id(db, id_extracurricular)
+        if not extra:
+            raise ValueError("Ekstrakurikuler tidak ditemukan.")
+
+        meetings_payload = self.get_attendance_meetings(db, id_extracurricular, user_payload)
+        all_meetings = meetings_payload.get("meetings", [])
+
+        att_rows = (
+            db.query(ExtracurricularAttendanceModel)
+            .filter(ExtracurricularAttendanceModel.id_extracurricular == id_extracurricular)
+            .all()
+        )
+        # Map (id_student, date_str) -> kode status (H/S/I/A)
+        status_code_map = {"HADIR": "H", "SAKIT": "S", "IZIN": "I", "ALPA": "A"}
+        att_map: Dict[str, Dict[str, str]] = {}
+        recorded_dates = set()
+        for a in att_rows:
+            d_str = a.meeting_date.isoformat() if a.meeting_date else ""
+            if not d_str:
+                continue
+            recorded_dates.add(d_str)
+            att_map.setdefault(a.id_student, {})[d_str] = status_code_map.get(
+                (a.status or "").upper(), (a.status or "")[:1].upper()
+            )
+
+        # Kumpulkan kolom tanggal: semua pertemuan terjadwal (atau tanggal tercatat)
+        meeting_dates: List[str] = []
+        seen_d = set()
+        for m in all_meetings:
+            d_str = m.get("date", "")
+            if d_str and d_str not in seen_d:
+                seen_d.add(d_str)
+                meeting_dates.append(d_str)
+        for d_str in sorted(recorded_dates):
+            if d_str not in seen_d:
+                seen_d.add(d_str)
+                meeting_dates.append(d_str)
+        meeting_dates.sort()
+
+        date_columns: List[Dict[str, str]] = []
+        for d_str in meeting_dates:
+            try:
+                dt_obj = _dt.strptime(d_str, "%Y-%m-%d")
+                lbl = dt_obj.strftime("%d/%m")
+            except Exception:
+                lbl = d_str
+            date_columns.append({"date": d_str, "label": lbl})
+
+        parts = self.repo.find_participants(db, id_extracurricular)
+        active_parts = [p for p in parts if p.status == "aktif" and p.student]
+        class_map = self._get_student_class_map(
+            db, [p.id_student for p in active_parts], extra.id_school_information
+        )
+        active_parts.sort(
+            key=lambda p: (
+                class_map.get(p.id_student, "").upper(),
+                f"{p.student.first_name or ''} {p.student.last_name or ''}".strip().upper(),
+            )
+        )
+
+        students_rows: List[Dict[str, Any]] = []
+        for idx, p in enumerate(active_parts, start=1):
+            st = p.student
+            stu_name = f"{st.first_name or ''} {st.last_name or ''}".strip() or "-"
+            students_rows.append(
+                {
+                    "no": idx,
+                    "name": stu_name,
+                    "kelas": class_map.get(p.id_student, "-"),
+                    "attendance": att_map.get(p.id_student, {}),
+                }
+            )
+
+        coach_names = []
+        for c in (extra.coaches or []):
+            emp = getattr(c, "employee", None)
+            if emp:
+                nm = (
+                    getattr(emp, "formatted_name", None)
+                    or f"{emp.first_name or ''} {emp.last_name or ''}".strip()
+                )
+                if nm:
+                    coach_names.append(nm)
+        pembina_label = ", ".join(coach_names) if coach_names else "-"
+
+        si = getattr(extra, "school_information", None)
+        periode_label = si.periode if si and getattr(si, "periode", None) else "-"
+
+        pdf_bytes = generate_kehadiran_ekstra_pdf_bytes(
+            nama_ekstra=extra.nama_ekstra,
+            periode=periode_label,
+            semester=extra.semester or "",
+            pembina_label=pembina_label,
+            date_columns=date_columns,
+            students=students_rows,
+        )
+        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in extra.nama_ekstra)
+        return BytesIO(pdf_bytes), f"Kehadiran_Ekstrakurikuler_{safe_name}.pdf"

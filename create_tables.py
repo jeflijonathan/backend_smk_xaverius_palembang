@@ -22,6 +22,9 @@ import domains.announcement.announcement_model
 import domains.extracurricular.extracurricular_model
 import domains.rapor.rapor_model
 import domains.parent.parent_model
+import domains.auth.password_reset_model
+import domains.internshipSupervisor.internship_supervisor_model
+import domains.learningObjective.learning_objective_model
 
 if __name__ == "__main__":
     print("Creating all tables in database...")

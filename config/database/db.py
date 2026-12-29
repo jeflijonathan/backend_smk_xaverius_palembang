@@ -45,3 +45,10 @@ import domains.classroom.classroom_model
 import domains.schedule.schedule_model
 import domains.attendance.attendance_model
 import domains.dailyAttendance.daily_attendance_model
+import domains.auth.password_reset_model
+import domains.announcement.announcement_model
+import domains.extracurricular.extracurricular_model
+import domains.internshipSupervisor.internship_supervisor_model
+import domains.learningObjective.learning_objective_model
+import domains.parent.parent_model
+import domains.rapor.rapor_model

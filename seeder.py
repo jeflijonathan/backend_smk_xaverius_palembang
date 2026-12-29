@@ -91,7 +91,7 @@ def seed_first_employee(db):
     db.flush()
 
     # 2. Assign roles: admin
-    admin_role = db.query(RoleModel).filter(RoleModel.name == "admin").first()
+    admin_role = db.query(RoleModel).filter(RoleModel.name == "kurikulum").first()
     if admin_role:
         user.roles = [admin_role]
         db.flush()

@@ -8,6 +8,7 @@ class EffectiveWeekBase(BaseModel):
     id_school_information: Optional[str] = None
     id_major: Optional[str] = None
     id_majors: Optional[Union[List[str], str]] = None
+    kelas: Optional[str] = None
     Alokasi_Intrakurikuler: Optional[int] = 0
     Alokasi_Kokurikuler: Optional[int] = 0
 
@@ -21,6 +22,7 @@ class EffectiveWeekUpdate(BaseModel):
     id_school_information: Optional[str] = None
     id_major: Optional[str] = None
     id_majors: Optional[Union[List[str], str]] = None
+    kelas: Optional[str] = None
     Alokasi_Intrakurikuler: Optional[int] = None
     Alokasi_Kokurikuler: Optional[int] = None
 

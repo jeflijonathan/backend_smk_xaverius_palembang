@@ -102,6 +102,13 @@ class EffectiveWeekService:
             else:
                 major_name = "General (All Majors)"
 
+            resolved_kelas = (getattr(r, "kelas", None) or (subj.kelas if subj else None) or "X").strip()
+            resolved_fase = (
+                "E"
+                if resolved_kelas.upper() in ("X", "10")
+                else ("F" if resolved_kelas.upper() in ("XI", "XII", "11", "12") else (subj.fase if subj else "E"))
+            )
+
             results.append({
                 "id_effective_week": r.id_effective_week,
                 "id": r.id_effective_week,
@@ -117,17 +124,17 @@ class EffectiveWeekService:
                 "majors": majors_info,
                 "subject_name": subj.name if subj else "Mata Pelajaran",
                 "code_subject": subj.code_subject if subj else "",
-                "kelas": subj.kelas if subj else "X",
-                "fase": subj.fase if subj else "E",
-                "rombel": f"Kelas {subj.kelas if subj and subj.kelas else 'X'}-A",
+                "kelas": resolved_kelas,
+                "fase": resolved_fase,
+                "rombel": f"Kelas {resolved_kelas}-A",
                 "created_at": r.created_at.isoformat() if r.created_at else "",
                 "updated_at": r.updated_at.isoformat() if r.updated_at else "",
                 "subject": {
                     "id": subj.id_subject if subj else "",
                     "name": subj.name if subj else "",
                     "code_subject": subj.code_subject if subj else "",
-                    "kelas": subj.kelas if subj else "X",
-                    "fase": subj.fase if subj else "E",
+                    "kelas": resolved_kelas,
+                    "fase": resolved_fase,
                     "category": {
                         "name": cat_name,
                     },

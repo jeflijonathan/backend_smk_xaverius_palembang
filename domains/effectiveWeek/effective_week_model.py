@@ -1,7 +1,7 @@
 import uuid
-from sqlalchemy import Column, String, Integer, Text, ForeignKey
+from sqlalchemy import Column, String, Integer, Text, ForeignKey, text
 from sqlalchemy.orm import relationship, synonym
-from config.database.db import Base
+from config.database.db import Base, engine
 from common.consts.timestamps import Timestamps
 
 
@@ -33,6 +33,7 @@ class EffectiveWeekModel(Base, Timestamps):
         nullable=True,
     )
     id_majors = Column(Text, nullable=True)
+    kelas = Column(String(20), nullable=True)
     Alokasi_Intrakurikuler = Column(Integer, default=0, nullable=False)
     Alokasi_Kokurikuler = Column(Integer, default=0, nullable=False)
 
@@ -46,3 +47,13 @@ class EffectiveWeekModel(Base, Timestamps):
         "SchoolInformationModel",
         foreign_keys=[id_school_information],
     )
+
+
+try:
+    with engine.connect() as conn:
+        cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM effective_weeks"))]
+        if "kelas" not in cols:
+            conn.execute(text("ALTER TABLE effective_weeks ADD COLUMN kelas VARCHAR(20) NULL"))
+            conn.commit()
+except Exception:
+    pass

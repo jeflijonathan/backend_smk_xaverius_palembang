@@ -177,17 +177,34 @@ class EffectiveWeekService:
             if active_info:
                 data_dict["id_school_information"] = active_info.id_school_information
 
-        # Cegah duplikasi alokasi untuk (id_subject + id_school_information + kelas) yang sama
+        # Validasi kesesuaian tingkat kelas dengan master mata pelajaran + cegah duplikasi
         subj = (
             db.query(SchoolSubjectModel)
             .filter(SchoolSubjectModel.id_subject == data_dict.get("id_subject"))
             .first()
         )
-        target_kelas = (
-            (data_dict.get("kelas") or (subj.kelas if subj else None) or "X")
-            .strip()
-            .upper()
-        )
+        if not subj:
+            raise ValueError("Mata pelajaran tidak ditemukan.")
+
+        def _norm_kelas(val: Optional[str]) -> str:
+            raw = (val or "").strip().upper().replace("KELAS", "").strip()
+            if raw in ("10", "X"):
+                return "X"
+            if raw in ("11", "XI"):
+                return "XI"
+            if raw in ("12", "XII"):
+                return "XII"
+            return raw
+
+        subj_kelas = _norm_kelas(subj.kelas)
+        req_kelas = _norm_kelas(data_dict.get("kelas")) if data_dict.get("kelas") else subj_kelas
+        if subj_kelas and req_kelas and subj_kelas != req_kelas:
+            raise ValueError(
+                f"Mata pelajaran '{subj.name}' dikhususkan untuk Kelas {subj_kelas}, "
+                f"tidak dapat dimasukkan ke Kelas {req_kelas}."
+            )
+
+        target_kelas = req_kelas or subj_kelas or "X"
         data_dict["kelas"] = target_kelas
 
         existing_rows = (

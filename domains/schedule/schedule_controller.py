@@ -375,7 +375,7 @@ class JenisJamController(
 
 
 from pydantic import BaseModel
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 class RosterScheduleSaveRequest(BaseModel):
     schedules: Dict[str, Any]

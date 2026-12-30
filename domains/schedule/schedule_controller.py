@@ -495,9 +495,15 @@ class MatrixScheduleController(
         def shuffle_kbm_schedule(
             id_school_information: str,
             data: MatrixScheduleShuffleRequest,
+            db: Session = Depends(get_db),
         ):
             try:
                 from domains.schedule.schedule_shuffler import shuffle_kbm_matrix_schedule
+                from domains.effectiveWeek.effective_week_service import EffectiveWeekService
+
+                # Selalu baca Alokasi Waktu (effective_weeks) terbaru langsung dari MySQL
+                db_allocations = EffectiveWeekService().get_all(db, id_school_information)
+                effective_allocations = db_allocations if db_allocations else (data.effective_allocations or [])
 
                 result = shuffle_kbm_matrix_schedule(
                     rows=data.rows,
@@ -505,7 +511,7 @@ class MatrixScheduleController(
                     teachers=data.teachers,
                     teacher_requests=data.teacher_requests or [],
                     guru_piket=data.guru_piket or [],
-                    effective_allocations=data.effective_allocations or [],
+                    effective_allocations=effective_allocations,
                     prioritize_requests=bool(data.prioritize_requests),
                     balance_distribution=bool(data.balance_distribution),
                     randomize_teachers=bool(data.randomize_teachers),

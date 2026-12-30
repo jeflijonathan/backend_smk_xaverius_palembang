@@ -27,6 +27,91 @@ def _get_subject_target_jp(teacher: Dict[str, Any], subject_code: Optional[str] 
     return 4
 
 
+def _normalize_grade(val: Any) -> str:
+    raw = _normalize(val).replace("KELAS", "").strip()
+    if raw in ("10", "X"):
+        return "X"
+    if raw in ("11", "XI"):
+        return "XI"
+    if raw in ("12", "XII"):
+        return "XII"
+    # Ambil token pertama jika format "X RPL 1"
+    first = raw.split()[0] if raw else ""
+    if first in ("10", "X"):
+        return "X"
+    if first in ("11", "XI"):
+        return "XI"
+    if first in ("12", "XII"):
+        return "XII"
+    return raw
+
+
+def _major_tokens(text: Any) -> Set[str]:
+    """Hasilkan token normalisasi + singkatan/akronim dari nama jurusan.
+    Contoh: 'Rekayasa Perangkat Lunak' -> {'REKAYASA PERANGKAT LUNAK', 'RPL'}
+    """
+    norm = _normalize(text)
+    if not norm:
+        return set()
+    tokens: Set[str] = {norm}
+    stop_words = {"DAN", "DI", "KE", "DARI", "YANG", "OF", "AND", "&", "-"}
+    words = [w for w in norm.replace("(", " ").replace(")", " ").split() if w and w not in stop_words]
+    if len(words) >= 2:
+        acronym = "".join(w[0] for w in words if w[0].isalpha())
+        if len(acronym) >= 2:
+            tokens.add(acronym)
+    # Tambahkan juga setiap kata >= 2 huruf yang bukan angka (misal 'RPL' dari 'X RPL 1')
+    for w in words:
+        if len(w) >= 2 and not w.isdigit() and w not in ("X", "XI", "XII", "KELAS"):
+            tokens.add(w)
+    return tokens
+
+
+def _majors_match(alloc_major_list: List[str], class_tokens: Set[str]) -> bool:
+    for am in alloc_major_list:
+        am_tokens = _major_tokens(am)
+        if am_tokens & class_tokens:
+            return True
+        for at in am_tokens:
+            for ct in class_tokens:
+                if len(at) >= 3 and len(ct) >= 3 and (at in ct or ct in at):
+                    return True
+    return False
+
+
+def _extract_alloc_majors(alloc: Dict[str, Any]) -> List[str]:
+    """Ambil daftar jurusan spesifik dari record Alokasi Waktu.
+    Kosong [] berarti UMUM (semua jurusan).
+    """
+    generic_labels = {"GENERAL (ALL MAJORS)", "UMUM", "SEMUA", "ALL", "ALL MAJORS"}
+    majors: List[str] = []
+
+    if isinstance(alloc.get("major_names"), list):
+        for m in alloc["major_names"]:
+            norm = _normalize(m)
+            if norm and norm not in generic_labels:
+                majors.append(norm)
+
+    if not majors and isinstance(alloc.get("majors"), list):
+        for m in alloc["majors"]:
+            if isinstance(m, dict) and m.get("name"):
+                norm = _normalize(m["name"])
+                if norm and norm not in generic_labels:
+                    majors.append(norm)
+            elif isinstance(m, str) and m.strip():
+                norm = _normalize(m)
+                if norm and norm not in generic_labels:
+                    majors.append(norm)
+
+    if not majors and alloc.get("major_name"):
+        for part in str(alloc["major_name"]).split(","):
+            norm = _normalize(part)
+            if norm and norm not in generic_labels:
+                majors.append(norm)
+
+    return majors
+
+
 def _is_teacher_eligible_for_class(
     teacher: Dict[str, Any],
     target_class: Dict[str, Any],
@@ -35,12 +120,11 @@ def _is_teacher_eligible_for_class(
 ) -> bool:
     class_raw_name = _normalize(target_class.get("name"))
     class_major = _normalize(target_class.get("major"))
-    class_grade = _normalize(target_class.get("grade"))
-    class_grade_num = "10" if class_grade == "X" else "11" if class_grade == "XI" else "12"
+    class_grade = _normalize_grade(target_class.get("grade") or class_raw_name)
 
     name_parts = class_raw_name.split()
     extracted_major = " ".join(name_parts[1:]) if len(name_parts) > 1 else ""
-    effective_class_majors = [m for m in (class_major, extracted_major) if m]
+    class_tokens = _major_tokens(class_major) | _major_tokens(extracted_major)
 
     subjects = teacher.get("subjects") or []
     subj = next((s for s in subjects if s.get("subjectCode") == subject_code), None)
@@ -50,72 +134,63 @@ def _is_teacher_eligible_for_class(
     subj_code_test = subject_code or teacher.get("subjectCode")
     subj_name_test = (subj.get("subjectName") if subj else None) or teacher.get("subjectName")
 
-    # 1. Penugasan spesifik kelas dari data Pengajaran
-    assigned_classes = (subj or {}).get("assignedClassNames") or []
-    if assigned_classes:
-        for assigned_cn in assigned_classes:
-            clean_assigned = _normalize(assigned_cn)
-            if (
-                clean_assigned == class_raw_name
-                or clean_assigned in class_raw_name
-                or class_raw_name in clean_assigned
-            ):
-                return True
-        return False
-
-    # 2. Validasi alokasi per-jurusan / tingkat dari Effective Weeks
+    # 1. PRIORITAS UTAMA (WAJIB): Validasi terhadap Alokasi Waktu (effective_weeks) — Tingkat Kelas & Jurusan
     if allocations:
-        matching_alloc = None
-        for alloc in allocations:
-            code_match = (
+        matching_allocs = [
+            alloc
+            for alloc in allocations
+            if (
                 alloc.get("code_subject")
                 and subj_code_test
                 and _normalize(alloc.get("code_subject")) == _normalize(subj_code_test)
             )
-            name_match = (
+            or (
                 alloc.get("subject_name")
                 and subj_name_test
                 and _normalize_lower(alloc.get("subject_name")) == _normalize_lower(subj_name_test)
             )
-            if code_match or name_match:
-                matching_alloc = alloc
-                break
+        ]
 
-        if matching_alloc:
-            alloc_kelas = _normalize(matching_alloc.get("kelas"))
-            if alloc_kelas and alloc_kelas != "SEMUA":
-                if alloc_kelas not in (class_grade, class_grade_num):
-                    return False
+        if not matching_allocs:
+            # Mapel tidak terdaftar di Alokasi Waktu periode ini -> jangan masukkan
+            return False
 
-            alloc_majors: List[str] = []
-            if isinstance(matching_alloc.get("majors"), list):
-                for m in matching_alloc["majors"]:
-                    if isinstance(m, dict) and m.get("name"):
-                        alloc_majors.append(_normalize(m["name"]))
-                    elif isinstance(m, str) and m.strip():
-                        alloc_majors.append(_normalize(m))
-            if matching_alloc.get("major_name"):
-                alloc_majors.append(_normalize(matching_alloc["major_name"]))
+        matched_any_alloc = False
+        for alloc in matching_allocs:
+            # Cek Tingkat Kelas (X / XI / XII)
+            alloc_kelas_raw = _normalize(alloc.get("kelas") or (alloc.get("subject") or {}).get("kelas"))
+            if alloc_kelas_raw and alloc_kelas_raw != "SEMUA":
+                alloc_grade = _normalize_grade(alloc_kelas_raw)
+                if class_grade and alloc_grade and alloc_grade != class_grade:
+                    continue
 
-            if alloc_majors:
-                matched_major = any(
-                    am == cm or am in cm or cm in am
-                    for am in alloc_majors
-                    for cm in effective_class_majors
-                )
-                if not matched_major:
-                    return False
+            # Cek Jurusan (spesifik seperti RPL/TKJ/AKL/DKV, atau kosong = UMUM)
+            alloc_majors = _extract_alloc_majors(alloc)
+            if alloc_majors and not _majors_match(alloc_majors, class_tokens):
+                continue
+
+            matched_any_alloc = True
+            break
+
+        if not matched_any_alloc:
+            return False
+
+    # 2. Validasi tambahan: penugasan spesifik kelas dari data Pengajaran (jika ada)
+    assigned_classes = (subj or {}).get("assignedClassNames") or []
+    if assigned_classes:
+        matches_assigned = any(
+            _normalize(assigned_cn) == class_raw_name
+            or _normalize(assigned_cn) in class_raw_name
+            or class_raw_name in _normalize(assigned_cn)
+            for assigned_cn in assigned_classes
+        )
+        if not matches_assigned:
+            return False
 
     # 3. Fallback allowedMajors pada profil guru
     allowed_majors = (subj or {}).get("allowedMajors") or []
-    if allowed_majors:
-        matched_allowed = any(
-            _normalize(am) == cm or _normalize(am) in cm or cm in _normalize(am)
-            for am in allowed_majors
-            for cm in effective_class_majors
-        )
-        if not matched_allowed:
-            return False
+    if allowed_majors and not _majors_match([str(m) for m in allowed_majors], class_tokens):
+        return False
 
     return True
 

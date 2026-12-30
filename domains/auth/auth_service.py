@@ -3,7 +3,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 import jwt
-from passlib.context import CryptContext
+import bcrypt
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 from config.env.env import env
@@ -24,15 +24,15 @@ from domains.auth.dto.auth_dto import (
     ProfileUpdateRequest,
 )
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-
 def verify_password(plain_password: str, hashed_or_plain: str) -> bool:
     if not hashed_or_plain:
         return False
     if hashed_or_plain.startswith("$2"):
         try:
-            return pwd_context.verify(plain_password, hashed_or_plain)
+            return bcrypt.checkpw(
+                plain_password.encode("utf-8"),
+                hashed_or_plain.encode("utf-8"),
+            )
         except Exception:
             return False
     # Fallback to direct plaintext comparison
@@ -40,7 +40,10 @@ def verify_password(plain_password: str, hashed_or_plain: str) -> bool:
 
 
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(
+        password.encode("utf-8"),
+        bcrypt.gensalt(),
+    ).decode("utf-8")
 
 
 def create_access_token(

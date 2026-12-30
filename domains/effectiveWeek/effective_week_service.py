@@ -207,6 +207,26 @@ class EffectiveWeekService:
         target_kelas = req_kelas or subj_kelas or "X"
         data_dict["kelas"] = target_kelas
 
+        def _parse_major_ids(raw_majors, single_major) -> set:
+            ids = set()
+            if raw_majors:
+                if isinstance(raw_majors, list):
+                    ids.update(str(x).strip() for x in raw_majors if x)
+                elif isinstance(raw_majors, str):
+                    try:
+                        parsed = json.loads(raw_majors)
+                        if isinstance(parsed, list):
+                            ids.update(str(x).strip() for x in parsed if x)
+                        elif parsed:
+                            ids.add(str(parsed).strip())
+                    except Exception:
+                        ids.update(x.strip() for x in raw_majors.split(",") if x.strip())
+            if not ids and single_major:
+                ids.add(str(single_major).strip())
+            return ids
+
+        new_major_ids = _parse_major_ids(data_dict.get("id_majors"), data_dict.get("id_major"))
+
         existing_rows = (
             db.query(EffectiveWeekModel)
             .filter(
@@ -217,11 +237,15 @@ class EffectiveWeekService:
             .all()
         )
         for ex in existing_rows:
-            ex_kelas = (getattr(ex, "kelas", None) or (subj.kelas if subj else None) or "X").strip().upper()
-            if ex_kelas == target_kelas:
-                subj_name = subj.name if subj else "Mata pelajaran ini"
+            ex_kelas = _norm_kelas(getattr(ex, "kelas", None) or (subj.kelas if subj else None) or "X")
+            if ex_kelas != target_kelas:
+                continue
+            ex_major_ids = _parse_major_ids(getattr(ex, "id_majors", None), ex.id_major)
+            # Hanya duplikat jika ada jurusan yang sama (atau sama-sama UMUM/tanpa jurusan)
+            is_overlap = (not ex_major_ids and not new_major_ids) or bool(ex_major_ids & new_major_ids)
+            if is_overlap:
                 raise ValueError(
-                    f"Alokasi untuk {subj_name} di Kelas {target_kelas} sudah ada pada periode ini."
+                    f"Alokasi untuk {subj.name} di Kelas {target_kelas} untuk jurusan yang dipilih sudah ada pada periode ini."
                 )
 
         return self.repo.create(db, data_dict)

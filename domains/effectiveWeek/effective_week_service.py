@@ -176,6 +176,37 @@ class EffectiveWeekService:
                 )
             if active_info:
                 data_dict["id_school_information"] = active_info.id_school_information
+
+        # Cegah duplikasi alokasi untuk (id_subject + id_school_information + kelas) yang sama
+        subj = (
+            db.query(SchoolSubjectModel)
+            .filter(SchoolSubjectModel.id_subject == data_dict.get("id_subject"))
+            .first()
+        )
+        target_kelas = (
+            (data_dict.get("kelas") or (subj.kelas if subj else None) or "X")
+            .strip()
+            .upper()
+        )
+        data_dict["kelas"] = target_kelas
+
+        existing_rows = (
+            db.query(EffectiveWeekModel)
+            .filter(
+                EffectiveWeekModel.id_subject == data_dict.get("id_subject"),
+                EffectiveWeekModel.id_school_information == data_dict.get("id_school_information"),
+                EffectiveWeekModel.deleted_at == None,
+            )
+            .all()
+        )
+        for ex in existing_rows:
+            ex_kelas = (getattr(ex, "kelas", None) or (subj.kelas if subj else None) or "X").strip().upper()
+            if ex_kelas == target_kelas:
+                subj_name = subj.name if subj else "Mata pelajaran ini"
+                raise ValueError(
+                    f"Alokasi untuk {subj_name} di Kelas {target_kelas} sudah ada pada periode ini."
+                )
+
         return self.repo.create(db, data_dict)
 
     def update(self, db: Session, id_effective_week: str, data: EffectiveWeekUpdate):

@@ -201,12 +201,12 @@ def seed_classes(
 ) -> list[ClassModel]:
     print("\n[Master 4] Seeding Kelas, Detail Kelas & Penempatan 30 Siswa...")
     class_specs = [
-        ("X RPL 1", "X", "Rekayasa Perangkat Lunak", 1, 0),
-        ("XI RPL 1", "XI", "Rekayasa Perangkat Lunak", 2, 1),
-        ("XII RPL 1", "XII", "Rekayasa Perangkat Lunak", 2, 2),
-        ("X TKJ 1", "X", "Teknik Komputer dan Jaringan", 1, 3),
-        ("XI AKL 1", "XI", "Akuntansi dan Keuangan Lembaga", 3, 4),
-        ("XII DKV 1", "XII", "Desain Komunikasi Visual", 3, 5),
+        ("X RPL", "X", "Rekayasa Perangkat Lunak", 1, 0),
+        ("XI RPL", "XI", "Rekayasa Perangkat Lunak", 2, 1),
+        ("XII RPL", "XII", "Rekayasa Perangkat Lunak", 2, 2),
+        ("X TKJ", "X", "Teknik Komputer dan Jaringan", 1, 3),
+        ("XI AKL", "XI", "Akuntansi dan Keuangan Lembaga", 3, 4),
+        ("XII DKV", "XII", "Desain Komunikasi Visual", 3, 5),
     ]
     classes: list[ClassModel] = []
     created = 0

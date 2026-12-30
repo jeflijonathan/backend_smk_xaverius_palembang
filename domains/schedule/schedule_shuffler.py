@@ -3,6 +3,7 @@ Backend KBM Schedule Shuffler (Zero-Conflict, Max 3 Consecutive JP/Day, Strict W
 Hanya mengisi slot KBM (tidak mengubah / mengotomatiskan Ekstrakurikuler atau aktivitas khusus).
 """
 import copy
+import math
 import random
 from typing import Any, Dict, List, Optional, Set
 
@@ -15,15 +16,25 @@ def _normalize_lower(val: Any) -> str:
     return str(val or "").strip().lower()
 
 
+def _round_jp(val: Any, default: int = 4) -> int:
+    try:
+        num = float(val)
+        if num <= 0:
+            return default
+        return max(1, int(math.floor(num + 0.5)))
+    except (ValueError, TypeError):
+        return default
+
+
 def _get_subject_target_jp(teacher: Dict[str, Any], subject_code: Optional[str] = None) -> int:
     subjects = teacher.get("subjects") or []
     if subjects:
         if subject_code:
             for s in subjects:
                 if s.get("subjectCode") == subject_code and s.get("targetJp"):
-                    return int(s["targetJp"])
+                    return _round_jp(s["targetJp"])
         if subjects[0].get("targetJp"):
-            return int(subjects[0]["targetJp"])
+            return _round_jp(subjects[0]["targetJp"])
     return 4
 
 
@@ -312,7 +323,7 @@ def shuffle_kbm_matrix_schedule(
 
             subj_code = teacher_info.get("subjectCode") or f"SUBJ-{teacher_info['code']}"
             target_jp = _get_subject_target_jp(teacher_info, subj_code)
-            t_max_jp = int(teacher_info.get("targetJp") or 0)
+            t_max_jp = _round_jp(teacher_info.get("targetJp"), default=0) if teacher_info.get("targetJp") else 0
 
             eligible_classes = [
                 cn
@@ -446,7 +457,7 @@ def shuffle_kbm_matrix_schedule(
                 if weekly_cnt >= target_jp:
                     continue
 
-                t_max_jp = int(t.get("targetJp") or 0)
+                t_max_jp = _round_jp(t.get("targetJp"), default=0) if t.get("targetJp") else 0
                 if t_max_jp > 0 and teacher_assigned_hours.get(t_code, 0) >= t_max_jp:
                     continue
 

@@ -16,5 +16,6 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
             cd /var/www/pta/backend_smk_xaverius_palembang
-            git pull origin main
+            git fetch origin main
+            git reset --hard origin/main
             docker compose up -d --build

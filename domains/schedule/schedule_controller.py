@@ -428,6 +428,19 @@ class MatrixScheduleSaveRequest(BaseModel):
     is_synced: Optional[bool] = True
 
 
+class MatrixScheduleShuffleRequest(BaseModel):
+    rows: List[Any]
+    classes: List[Any]
+    teachers: List[Any]
+    teacher_requests: Optional[List[Any]] = []
+    guru_piket: Optional[List[Any]] = []
+    effective_allocations: Optional[List[Any]] = []
+    prioritize_requests: Optional[bool] = True
+    balance_distribution: Optional[bool] = True
+    randomize_teachers: Optional[bool] = True
+    max_daily_jp_per_subject: Optional[int] = 3
+
+
 class MatrixScheduleController(
     BaseController, prefix="/matrix-schedules", tags=["Matrix Schedules"]
 ):
@@ -474,6 +487,33 @@ class MatrixScheduleController(
                 )
                 return cls.handle_success(
                     data=record, message="Matrix schedule saved successfully"
+                )
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/{id_school_information}/shuffle", status_code=status.HTTP_200_OK)
+        def shuffle_kbm_schedule(
+            id_school_information: str,
+            data: MatrixScheduleShuffleRequest,
+        ):
+            try:
+                from domains.schedule.schedule_shuffler import shuffle_kbm_matrix_schedule
+
+                result = shuffle_kbm_matrix_schedule(
+                    rows=data.rows,
+                    classes=data.classes,
+                    teachers=data.teachers,
+                    teacher_requests=data.teacher_requests or [],
+                    guru_piket=data.guru_piket or [],
+                    effective_allocations=data.effective_allocations or [],
+                    prioritize_requests=bool(data.prioritize_requests),
+                    balance_distribution=bool(data.balance_distribution),
+                    randomize_teachers=bool(data.randomize_teachers),
+                    max_daily_jp_per_subject=int(data.max_daily_jp_per_subject or 3),
+                )
+                return cls.handle_success(
+                    data=result,
+                    message="Jadwal KBM berhasil diacak oleh server",
                 )
             except Exception as error:
                 cls.handle_error(detail=str(error))

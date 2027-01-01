@@ -2159,6 +2159,24 @@ class DailyAttendanceService:
             else (nik_val or None)
         )
 
+        nisn_val = (student.nisn or "").strip()
+        nisn_masked = (
+            f"{nisn_val[:3]}{'*' * max(len(nisn_val) - 6, 3)}{nisn_val[-3:]}"
+            if len(nisn_val) >= 6
+            else (f"{nisn_val[:2]}{'*' * max(len(nisn_val) - 2, 2)}" if nisn_val else "-")
+        )
+
+        raw_full_name = f"{student.first_name} {student.last_name or ''}".strip()
+        masked_name_parts = []
+        for part in raw_full_name.split():
+            if len(part) <= 1:
+                masked_name_parts.append("*")
+            elif len(part) == 2:
+                masked_name_parts.append(part[0] + "*")
+            else:
+                masked_name_parts.append(part[:2] + "*" * (len(part) - 2))
+        name_masked = " ".join(masked_name_parts) if masked_name_parts else "-"
+
         recent_records = [
             {
                 "date": r.date.isoformat() if r.date else "-",
@@ -2171,8 +2189,8 @@ class DailyAttendanceService:
 
         return {
             "student": {
-                "name": f"{student.first_name} {student.last_name or ''}".strip(),
-                "nisn": student.nisn or "-",
+                "name": name_masked,
+                "nisn": nisn_masked,
                 "nik_masked": nik_masked,
                 "class_name": class_name,
                 "school_name": school_name,

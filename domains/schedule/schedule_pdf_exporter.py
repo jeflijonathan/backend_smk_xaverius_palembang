@@ -283,21 +283,36 @@ def generate_schedule_pdf_bytes(
             title = str(special.get("title") or "").upper()
             _draw_centered_text(draw, (x_cls_start, ry1, x_end, ry2), title, f_special, bold=True)
         elif is_ekstra:
-            # Show per-class extra if populated, else merged title
-            vals = [str(extra_map.get(c.get("name"), "")).strip() for c in sorted_classes]
+            # Show per-class extra if populated, merging adjacent classes with the same activity
+            vals = [
+                str(
+                    extra_map.get(c.get("name"))
+                    or (extra_map.get(c.get("id")) if c.get("id") else "")
+                    or ""
+                ).strip()
+                for c in sorted_classes
+            ]
             non_empty = [v for v in vals if v]
             if not non_empty:
                 title = str((special or {}).get("title") or row.get("activityName") or "EKSTRA").upper()
                 _draw_centered_text(draw, (x_cls_start, ry1, x_end, ry2), title, f_special, bold=True)
-            elif len(set(non_empty)) == 1 and len(non_empty) == len(sorted_classes):
-                _draw_centered_text(draw, (x_cls_start, ry1, x_end, ry2), non_empty[0].upper(), f_special, bold=True)
             else:
-                for c_idx, cls_obj in enumerate(sorted_classes):
-                    cx1 = int(round(x_cls_start + c_idx * w_cls))
-                    cx2 = int(round(x_cls_start + (c_idx + 1) * w_cls)) if c_idx < num_cls - 1 else x_end
-                    if c_idx > 0:
+                display_vals = [v if v else "-" for v in vals]
+                spans = []
+                start_idx = 0
+                for idx in range(1, len(display_vals) + 1):
+                    if (
+                        idx == len(display_vals)
+                        or display_vals[idx].strip().lower() != display_vals[start_idx].strip().lower()
+                    ):
+                        spans.append((start_idx, idx - 1, display_vals[start_idx]))
+                        start_idx = idx
+
+                for s_idx, e_idx, txt in spans:
+                    cx1 = int(round(x_cls_start + s_idx * w_cls))
+                    cx2 = int(round(x_cls_start + (e_idx + 1) * w_cls)) if e_idx < num_cls - 1 else x_end
+                    if s_idx > 0:
                         draw.line((cx1, ry1, cx1, ry2), fill="#000000", width=1)
-                    txt = str(extra_map.get(cls_obj.get("name"), "") or "-")
                     _draw_centered_text(draw, (cx1, ry1, cx2, ry2), txt, f_cell, bold=True)
         else:
             cells = row.get("classCells") or {}

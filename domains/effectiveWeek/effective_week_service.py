@@ -240,13 +240,10 @@ class EffectiveWeekService:
             ex_kelas = _norm_kelas(getattr(ex, "kelas", None) or (subj.kelas if subj else None) or "X")
             if ex_kelas != target_kelas:
                 continue
-            ex_major_ids = _parse_major_ids(getattr(ex, "id_majors", None), ex.id_major)
-            # Hanya duplikat jika ada jurusan yang sama (atau sama-sama UMUM/tanpa jurusan)
-            is_overlap = (not ex_major_ids and not new_major_ids) or bool(ex_major_ids & new_major_ids)
-            if is_overlap:
-                raise ValueError(
-                    f"Alokasi untuk {subj.name} di Kelas {target_kelas} untuk jurusan yang dipilih sudah ada pada periode ini."
-                )
+            raise ValueError(
+                f"Alokasi untuk {subj.name} di Kelas {target_kelas} sudah ada pada periode ini. "
+                f"Tidak perlu input ulang, silakan edit data yang sudah ada untuk menggabungkan jurusan."
+            )
 
         return self.repo.create(db, data_dict)
 

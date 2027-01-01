@@ -1,11 +1,13 @@
 """
 Backend KBM Schedule Shuffler (Zero-Conflict, Max 3 Consecutive JP/Day, Strict Weekly JP Cap).
 Hanya mengisi slot KBM (tidak mengubah / mengotomatiskan Ekstrakurikuler atau aktivitas khusus).
+Mendukung guru mengajar mapel yang sama di beberapa kelas (selama tidak bentrok jam)
+dan mengembalikan peringatan (warnings) jika guru kurang / belum tersedia untuk suatu mapel.
 """
 import copy
 import math
 import random
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 def _normalize(val: Any) -> str:
@@ -21,17 +23,39 @@ def _round_jp(val: Any, default: int = 4) -> int:
         num = float(val)
         if num <= 0:
             return default
-        return max(1, int(math.floor(num + 0.5)))
+        return max(1, int(math.ceil(num)))
     except (ValueError, TypeError):
         return default
 
 
-def _get_subject_target_jp(teacher: Dict[str, Any], subject_code: Optional[str] = None) -> int:
+def _get_alloc_weekly_jp(alloc: Optional[Dict[str, Any]]) -> Optional[int]:
+    if not alloc:
+        return None
+    try:
+        intra = float(alloc.get("Alokasi_Intrakurikuler") or 0)
+        koku = float(alloc.get("Alokasi_Kokurikuler") or 0)
+        total = intra + koku
+        if total > 0:
+            return max(1, int(math.ceil(total / 36.0)))
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _get_subject_target_jp(
+    teacher: Dict[str, Any],
+    subject_code: Optional[str] = None,
+    matching_alloc: Optional[Dict[str, Any]] = None,
+) -> int:
+    alloc_jp = _get_alloc_weekly_jp(matching_alloc)
+    if alloc_jp is not None:
+        return alloc_jp
+
     subjects = teacher.get("subjects") or []
     if subjects:
         if subject_code:
             for s in subjects:
-                if s.get("subjectCode") == subject_code and s.get("targetJp"):
+                if _normalize(s.get("subjectCode")) == _normalize(subject_code) and s.get("targetJp"):
                     return _round_jp(s["targetJp"])
         if subjects[0].get("targetJp"):
             return _round_jp(subjects[0]["targetJp"])
@@ -46,7 +70,6 @@ def _normalize_grade(val: Any) -> str:
         return "XI"
     if raw in ("12", "XII"):
         return "XII"
-    # Ambil token pertama jika format "X RPL 1"
     first = raw.split()[0] if raw else ""
     if first in ("10", "X"):
         return "X"
@@ -71,7 +94,6 @@ def _major_tokens(text: Any) -> Set[str]:
         acronym = "".join(w[0] for w in words if w[0].isalpha())
         if len(acronym) >= 2:
             tokens.add(acronym)
-    # Tambahkan juga setiap kata >= 2 huruf yang bukan angka (misal 'RPL' dari 'X RPL 1')
     for w in words:
         if len(w) >= 2 and not w.isdigit() and w not in ("X", "XI", "XII", "KELAS"):
             tokens.add(w)
@@ -123,71 +145,123 @@ def _extract_alloc_majors(alloc: Dict[str, Any]) -> List[str]:
     return majors
 
 
-def _is_teacher_eligible_for_class(
-    teacher: Dict[str, Any],
-    target_class: Dict[str, Any],
-    allocations: List[Dict[str, Any]],
-    subject_code: Optional[str] = None,
-) -> bool:
+def _class_grade_and_tokens(target_class: Dict[str, Any]) -> Tuple[str, Set[str]]:
     class_raw_name = _normalize(target_class.get("name"))
     class_major = _normalize(target_class.get("major"))
     class_grade = _normalize_grade(target_class.get("grade") or class_raw_name)
-
     name_parts = class_raw_name.split()
     extracted_major = " ".join(name_parts[1:]) if len(name_parts) > 1 else ""
     class_tokens = _major_tokens(class_major) | _major_tokens(extracted_major)
+    return class_grade, class_tokens
 
+
+def _alloc_matches_class(alloc: Dict[str, Any], target_class: Dict[str, Any]) -> bool:
+    class_grade, class_tokens = _class_grade_and_tokens(target_class)
+
+    alloc_kelas_raw = _normalize(alloc.get("kelas") or (alloc.get("subject") or {}).get("kelas"))
+    if alloc_kelas_raw and alloc_kelas_raw != "SEMUA":
+        alloc_grade = _normalize_grade(alloc_kelas_raw)
+        if class_grade and alloc_grade and alloc_grade != class_grade:
+            return False
+
+    alloc_majors = _extract_alloc_majors(alloc)
+    if alloc_majors and not _majors_match(alloc_majors, class_tokens):
+        return False
+
+    return True
+
+
+def _find_matching_alloc(
+    subj_code: Optional[str],
+    subj_name: Optional[str],
+    target_class: Dict[str, Any],
+    allocations: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if not allocations:
+        return None
+
+    for alloc in allocations:
+        alloc_code = alloc.get("code_subject") or (alloc.get("subject") or {}).get("code_subject")
+        alloc_name = alloc.get("subject_name") or (alloc.get("subject") or {}).get("name")
+        code_match = bool(alloc_code and subj_code and _normalize(alloc_code) == _normalize(subj_code))
+        name_match = bool(alloc_name and subj_name and _normalize_lower(alloc_name) == _normalize_lower(subj_name))
+        if not (code_match or name_match):
+            continue
+        if _alloc_matches_class(alloc, target_class):
+            return alloc
+    return None
+
+
+def _get_teacher_subject_entries(teacher: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Ambil daftar mapel yang diampu guru (mendukung multi-mapel per guru)."""
     subjects = teacher.get("subjects") or []
-    subj = next((s for s in subjects if s.get("subjectCode") == subject_code), None)
-    if not subj and subjects:
-        subj = subjects[0]
+    entries: List[Dict[str, Any]] = []
+    seen_codes: Set[str] = set()
 
-    subj_code_test = subject_code or teacher.get("subjectCode")
-    subj_name_test = (subj.get("subjectName") if subj else None) or teacher.get("subjectName")
+    for s in subjects:
+        sc = str(s.get("subjectCode") or "").strip()
+        sn = str(s.get("subjectName") or "").strip()
+        if not sc and not sn:
+            continue
+        key = _normalize(sc or sn)
+        if key in seen_codes:
+            continue
+        seen_codes.add(key)
+        entries.append(
+            {
+                "subjectCode": sc or f"SUBJ-{teacher.get('code')}",
+                "subjectName": sn or teacher.get("subjectName") or sc,
+                "category": s.get("category") or teacher.get("category") or "UMUM",
+                "targetJp": s.get("targetJp") or teacher.get("targetJp") or 4,
+                "assignedClassNames": s.get("assignedClassNames") or [],
+                "allowedMajors": s.get("allowedMajors") or [],
+            }
+        )
 
-    # 1. PRIORITAS UTAMA (WAJIB): Validasi terhadap Alokasi Waktu (effective_weeks) — Tingkat Kelas & Jurusan
+    if not entries:
+        sc = str(teacher.get("subjectCode") or f"SUBJ-{teacher.get('code')}").strip()
+        sn = str(teacher.get("subjectName") or sc).strip()
+        entries.append(
+            {
+                "subjectCode": sc,
+                "subjectName": sn,
+                "category": teacher.get("category") or "UMUM",
+                "targetJp": teacher.get("targetJp") or 4,
+                "assignedClassNames": teacher.get("assignedClassNames") or [],
+                "allowedMajors": teacher.get("allowedMajors") or [],
+            }
+        )
+
+    return entries
+
+
+def _evaluate_teacher_subject_for_class(
+    teacher: Dict[str, Any],
+    subj_entry: Dict[str, Any],
+    target_class: Dict[str, Any],
+    allocations: List[Dict[str, Any]],
+) -> Tuple[bool, bool, Optional[Dict[str, Any]]]:
+    """
+    Evaluasi apakah (teacher, subj_entry) boleh mengajar di target_class.
+    Return: (is_eligible, is_directly_assigned, matching_alloc)
+    - Jika allocations tersedia: WAJIB cocok dengan Alokasi Waktu (tingkat kelas & jurusan).
+    - Jika guru sudah ditugaskan langsung ke kelas tersebut -> is_directly_assigned = True (prioritas utama).
+    - Jika guru mengampu mapel yang sama di kelas lain -> tetap eligible (is_directly_assigned = False)
+      agar guru yang sama bisa mengajar di kelas lain yang butuh mapel tersebut selama tidak bentrok jam!
+    """
+    class_raw_name = _normalize(target_class.get("name"))
+    _, class_tokens = _class_grade_and_tokens(target_class)
+
+    subj_code = subj_entry.get("subjectCode")
+    subj_name = subj_entry.get("subjectName")
+
+    matching_alloc: Optional[Dict[str, Any]] = None
     if allocations:
-        matching_allocs = [
-            alloc
-            for alloc in allocations
-            if (
-                alloc.get("code_subject")
-                and subj_code_test
-                and _normalize(alloc.get("code_subject")) == _normalize(subj_code_test)
-            )
-            or (
-                alloc.get("subject_name")
-                and subj_name_test
-                and _normalize_lower(alloc.get("subject_name")) == _normalize_lower(subj_name_test)
-            )
-        ]
+        matching_alloc = _find_matching_alloc(subj_code, subj_name, target_class, allocations)
+        if not matching_alloc:
+            return False, False, None
 
-        if not matching_allocs:
-            # Mapel tidak terdaftar di Alokasi Waktu periode ini -> jangan masukkan
-            return False
-
-        matched_any_alloc = False
-        for alloc in matching_allocs:
-            # Cek Tingkat Kelas (X / XI / XII)
-            alloc_kelas_raw = _normalize(alloc.get("kelas") or (alloc.get("subject") or {}).get("kelas"))
-            if alloc_kelas_raw and alloc_kelas_raw != "SEMUA":
-                alloc_grade = _normalize_grade(alloc_kelas_raw)
-                if class_grade and alloc_grade and alloc_grade != class_grade:
-                    continue
-
-            # Cek Jurusan (spesifik seperti RPL/TKJ/AKL/DKV, atau kosong = UMUM)
-            alloc_majors = _extract_alloc_majors(alloc)
-            if alloc_majors and not _majors_match(alloc_majors, class_tokens):
-                continue
-
-            matched_any_alloc = True
-            break
-
-        if not matched_any_alloc:
-            return False
-
-    # 2. Validasi tambahan: penugasan spesifik kelas dari data Pengajaran (jika ada)
-    assigned_classes = (subj or {}).get("assignedClassNames") or []
+    assigned_classes = subj_entry.get("assignedClassNames") or []
     if assigned_classes:
         matches_assigned = any(
             _normalize(assigned_cn) == class_raw_name
@@ -195,15 +269,21 @@ def _is_teacher_eligible_for_class(
             or class_raw_name in _normalize(assigned_cn)
             for assigned_cn in assigned_classes
         )
-        if not matches_assigned:
-            return False
+        if matches_assigned:
+            return True, True, matching_alloc
+        # Guru mengampu mapel ini di kelas lain, tapi mapel ini memang dialokasikan untuk target_class:
+        # izinkan sebagai shared teacher (prioritas di bawah guru yang ditugaskan langsung).
+        if allocations and matching_alloc is not None:
+            return True, False, matching_alloc
+        return False, False, None
 
-    # 3. Fallback allowedMajors pada profil guru
-    allowed_majors = (subj or {}).get("allowedMajors") or []
+    allowed_majors = subj_entry.get("allowedMajors") or []
     if allowed_majors and not _majors_match([str(m) for m in allowed_majors], class_tokens):
-        return False
+        if allocations and matching_alloc is not None:
+            return True, False, matching_alloc
+        return False, False, None
 
-    return True
+    return True, True, matching_alloc
 
 
 def shuffle_kbm_matrix_schedule(
@@ -222,10 +302,12 @@ def shuffle_kbm_matrix_schedule(
     Menyusun jadwal KBM bebas bentrok di sisi backend:
     - Maksimal 3 JP berdekatan per mapel per hari (misal 5 JP -> 3 JP hari A + 2 JP hari B).
     - Tidak terpecah di hari yang sama (harus langsung bersebelahan jika > 1 JP).
-    - Ketat mematuhi kuota target JP mingguan mapel per kelas DAN total target JP guru (tidak pernah kelebihan JP).
+    - Ketat mematuhi kuota target JP mingguan mapel per kelas (tidak pernah kelebihan JP).
     - 1 Mapel = 1 Guru per Kelas.
-    - Bebas bentrok antar kelas dan bebas bentrok jadwal guru piket.
+    - Guru yang mengampu mapel yang sama boleh mengajar lintas kelas yang alokasi waktunya cocok,
+      selama tidak bentrok jadwal dengan kelas lain maupun jadwal guru piket.
     - Khusus KBM saja (tidak mengubah Ekstrakurikuler / specialActivity).
+    - Mengembalikan daftar `warnings` jika ada mapel yang belum ada gurunya atau guru kurang.
     """
     requests_list = teacher_requests or []
     piket_list = guru_piket or []
@@ -238,6 +320,7 @@ def shuffle_kbm_matrix_schedule(
             "total_filled": 0,
             "requests_fulfilled": 0,
             "generated_rows": rows,
+            "warnings": [],
         }
 
     class_names = [c["name"] for c in classes if c.get("name")]
@@ -257,6 +340,17 @@ def shuffle_kbm_matrix_schedule(
     class_subject_assigned: Dict[str, Dict[str, int]] = {cn: {} for cn in class_names}
     class_subject_daily_assigned: Dict[str, Dict[str, Dict[str, int]]] = {cn: {} for cn in class_names}
     class_subject_teacher: Dict[str, Dict[str, int]] = {cn: {} for cn in class_names}
+
+    # Pre-extract daftar mapel per guru
+    teacher_subject_map: Dict[int, List[Dict[str, Any]]] = {
+        int(t["code"]): _get_teacher_subject_entries(t)
+        for t in teachers
+        if t.get("code") is not None
+    }
+
+    # Total slot KBM yang tersedia per minggu sebagai batas wajar maksimum beban guru
+    total_kbm_slots = sum(1 for r in generated_rows if not r.get("specialActivity"))
+    max_teacher_weekly_load = max(40, total_kbm_slots)
 
     def is_busy_piket(teacher: Dict[str, Any], day: str, jp_num: int) -> bool:
         t_code = int(teacher["code"])
@@ -288,24 +382,26 @@ def shuffle_kbm_matrix_schedule(
         teacher: Dict[str, Any],
         subj_code: str,
         subject_name: Optional[str] = None,
+        category: Optional[str] = None,
     ) -> None:
         t_code = int(teacher["code"])
+        norm_sc = _normalize(subj_code)
         row["classCells"][class_name] = {
             "teacherCode": t_code,
             "teacherName": teacher.get("name"),
             "subjectName": subject_name or teacher.get("subjectName"),
             "subjectCode": subj_code,
-            "category": teacher.get("category") or "UMUM",
+            "category": category or teacher.get("category") or "UMUM",
         }
         slot_teacher_occupied[row_key].add(t_code)
         teacher_assigned_hours[t_code] = teacher_assigned_hours.get(t_code, 0) + 1
-        class_subject_assigned[class_name][subj_code] = (
-            class_subject_assigned[class_name].get(subj_code, 0) + 1
+        class_subject_assigned[class_name][norm_sc] = (
+            class_subject_assigned[class_name].get(norm_sc, 0) + 1
         )
         day = str(row.get("day", ""))
         day_map = class_subject_daily_assigned[class_name].setdefault(day, {})
-        day_map[subj_code] = day_map.get(subj_code, 0) + 1
-        class_subject_teacher[class_name][subj_code] = t_code
+        day_map[norm_sc] = day_map.get(norm_sc, 0) + 1
+        class_subject_teacher[class_name][norm_sc] = t_code
 
     requests_fulfilled = 0
 
@@ -321,19 +417,26 @@ def shuffle_kbm_matrix_schedule(
             if not teacher_info:
                 continue
 
-            subj_code = teacher_info.get("subjectCode") or f"SUBJ-{teacher_info['code']}"
-            target_jp = _get_subject_target_jp(teacher_info, subj_code)
-            t_max_jp = _round_jp(teacher_info.get("targetJp"), default=0) if teacher_info.get("targetJp") else 0
-
-            eligible_classes = [
-                cn
-                for cn in class_names
-                if _is_teacher_eligible_for_class(
-                    teacher_info, class_by_name[cn], allocations_list, subj_code
-                )
-            ]
-            if not eligible_classes:
+            t_code = int(teacher_info["code"])
+            subj_entries = teacher_subject_map.get(t_code) or []
+            if not subj_entries:
                 continue
+            primary_entry = subj_entries[0]
+            subj_code = primary_entry["subjectCode"]
+            norm_sc = _normalize(subj_code)
+
+            eligible_class_info: List[Tuple[str, bool, Optional[Dict[str, Any]]]] = []
+            for cn in class_names:
+                is_elig, is_direct, m_alloc = _evaluate_teacher_subject_for_class(
+                    teacher_info, primary_entry, class_by_name[cn], allocations_list
+                )
+                if is_elig:
+                    eligible_class_info.append((cn, is_direct, m_alloc))
+            if not eligible_class_info:
+                continue
+
+            # Urutkan kelas yang ditugaskan langsung dulu
+            eligible_class_info.sort(key=lambda x: 1 if x[1] else 0, reverse=True)
 
             fulfilled_for_teacher = False
             for ps in req.get("preferredSlots") or []:
@@ -359,30 +462,34 @@ def shuffle_kbm_matrix_schedule(
                         continue
 
                     row_key = str(row.get("id", idx))
-                    t_code = int(teacher_info["code"])
                     if t_code in slot_teacher_occupied[row_key]:
                         continue
                     if is_busy_piket(teacher_info, str(row.get("day")), jp_num):
                         continue
-                    if t_max_jp > 0 and teacher_assigned_hours.get(t_code, 0) >= t_max_jp:
+                    if teacher_assigned_hours.get(t_code, 0) >= max_teacher_weekly_load:
                         continue
 
-                    candidate_classes = list(eligible_classes)
-                    if randomize_teachers:
-                        random.shuffle(candidate_classes)
-
-                    for cn in candidate_classes:
+                    for cn, _, m_alloc in eligible_class_info:
                         existing_cell = (row.get("classCells") or {}).get(cn)
                         if existing_cell and existing_cell.get("teacherCode"):
                             continue
-                        weekly_cnt = class_subject_assigned[cn].get(subj_code, 0)
-                        daily_cnt = class_subject_daily_assigned[cn].get(str(row.get("day")), {}).get(subj_code, 0)
+                        target_jp = _get_subject_target_jp(teacher_info, subj_code, m_alloc)
+                        weekly_cnt = class_subject_assigned[cn].get(norm_sc, 0)
+                        daily_cnt = class_subject_daily_assigned[cn].get(str(row.get("day")), {}).get(norm_sc, 0)
                         if weekly_cnt >= target_jp or daily_cnt >= max_daily_jp_per_subject:
                             continue
-                        existing_t = class_subject_teacher[cn].get(subj_code)
+                        existing_t = class_subject_teacher[cn].get(norm_sc)
                         if existing_t is not None and existing_t != t_code:
                             continue
-                        assign_cell(row, row_key, cn, teacher_info, subj_code, req.get("subjectName"))
+                        assign_cell(
+                            row,
+                            row_key,
+                            cn,
+                            teacher_info,
+                            subj_code,
+                            req.get("subjectName") or primary_entry["subjectName"],
+                            primary_entry.get("category"),
+                        )
                         fulfilled_for_teacher = True
                         break
 
@@ -390,6 +497,7 @@ def shuffle_kbm_matrix_schedule(
                 requests_fulfilled += 1
 
     # Step 2: Alokasi KBM bebas bentrok dengan blok maksimal 3 JP berdekatan & ketat batas target JP
+    # Mendukung guru mengajar lintas kelas untuk mapel yang sama selama tidak bentrok jam.
     for idx, row in enumerate(generated_rows):
         if row.get("specialActivity"):
             continue
@@ -424,56 +532,64 @@ def shuffle_kbm_matrix_schedule(
                 continue
 
             class_obj = class_by_name.get(class_name)
+            if not class_obj:
+                continue
+
             prev_cell = (prev_kbm_row.get("classCells") or {}).get(class_name) if prev_kbm_row else None
             prev_t_code = prev_cell.get("teacherCode") if prev_cell else None
-            prev_s_code = prev_cell.get("subjectCode") if prev_cell else None
+            prev_s_code = _normalize(prev_cell.get("subjectCode")) if prev_cell else ""
 
-            def is_chained(t: Dict[str, Any]) -> bool:
-                if prev_t_code is None or int(prev_t_code) != int(t["code"]):
+            def is_chained(t_code_val: int, sc_norm: str) -> bool:
+                if prev_t_code is None or int(prev_t_code) != t_code_val:
                     return False
-                sc = t.get("subjectCode") or f"SUBJ-{t['code']}"
-                return not prev_s_code or prev_s_code == sc
+                return not prev_s_code or prev_s_code == sc_norm
 
-            eligible_candidates: List[Dict[str, Any]] = []
+            # Kandidat adalah tuple: (teacher, subj_entry, is_direct, target_jp)
+            eligible_candidates: List[Tuple[Dict[str, Any], Dict[str, Any], bool, int]] = []
+
             for t in teachers:
                 t_code = int(t["code"])
-                subj_code = t.get("subjectCode") or f"SUBJ-{t_code}"
-
-                if class_obj and not _is_teacher_eligible_for_class(t, class_obj, allocations_list, subj_code):
-                    continue
                 if t_code in slot_teacher_occupied[row_key]:
                     continue
                 if is_busy_piket(t, day, jp_num):
                     continue
-
-                daily_cnt = class_subject_daily_assigned[class_name].get(day, {}).get(subj_code, 0)
-                if daily_cnt >= max_daily_jp_per_subject:
-                    continue
-                if daily_cnt > 0 and not is_chained(t):
+                if teacher_assigned_hours.get(t_code, 0) >= max_teacher_weekly_load:
                     continue
 
-                target_jp = _get_subject_target_jp(t, subj_code)
-                weekly_cnt = class_subject_assigned[class_name].get(subj_code, 0)
-                if weekly_cnt >= target_jp:
-                    continue
+                for subj_entry in teacher_subject_map.get(t_code) or []:
+                    subj_code = subj_entry["subjectCode"]
+                    norm_sc = _normalize(subj_code)
 
-                t_max_jp = _round_jp(t.get("targetJp"), default=0) if t.get("targetJp") else 0
-                if t_max_jp > 0 and teacher_assigned_hours.get(t_code, 0) >= t_max_jp:
-                    continue
+                    is_elig, is_direct, m_alloc = _evaluate_teacher_subject_for_class(
+                        t, subj_entry, class_obj, allocations_list
+                    )
+                    if not is_elig:
+                        continue
 
-                existing_t = class_subject_teacher[class_name].get(subj_code)
-                if existing_t is not None and existing_t != t_code:
-                    continue
+                    daily_cnt = class_subject_daily_assigned[class_name].get(day, {}).get(norm_sc, 0)
+                    if daily_cnt >= max_daily_jp_per_subject:
+                        continue
+                    if daily_cnt > 0 and not is_chained(t_code, norm_sc):
+                        continue
 
-                eligible_candidates.append(t)
+                    target_jp = _get_subject_target_jp(t, subj_code, m_alloc)
+                    weekly_cnt = class_subject_assigned[class_name].get(norm_sc, 0)
+                    if weekly_cnt >= target_jp:
+                        continue
+
+                    # 1 Mapel = 1 Guru per Kelas
+                    existing_t = class_subject_teacher[class_name].get(norm_sc)
+                    if existing_t is not None and existing_t != t_code:
+                        continue
+
+                    eligible_candidates.append((t, subj_entry, is_direct, target_jp))
 
             if not eligible_candidates:
                 continue
 
-            def is_requested(t: Dict[str, Any]) -> bool:
-                t_code = int(t["code"])
+            def is_requested(t_code_val: int) -> bool:
                 for req in requests_list:
-                    if req.get("status") == "CONFLICT" or req.get("teacherCode") != t_code:
+                    if req.get("status") == "CONFLICT" or req.get("teacherCode") != t_code_val:
                         continue
                     for ps in req.get("preferredSlots") or []:
                         if ps.get("day") != day:
@@ -486,29 +602,139 @@ def shuffle_kbm_matrix_schedule(
                 return False
 
             random_scores = {
-                int(t["code"]): (random.random() if randomize_teachers else 0.0)
-                for t in eligible_candidates
+                (int(t["code"]), _normalize(se["subjectCode"])): (random.random() if randomize_teachers else 0.0)
+                for t, se, _, _ in eligible_candidates
             }
 
-            def sort_key(t: Dict[str, Any]):
-                t_code = int(t["code"])
-                sc = t.get("subjectCode") or f"SUBJ-{t_code}"
-                rem_jp = _get_subject_target_jp(t, sc) - class_subject_assigned[class_name].get(sc, 0)
-                cat = _normalize(t.get("category"))
+            def sort_key(item: Tuple[Dict[str, Any], Dict[str, Any], bool, int]):
+                t, se, is_direct, target_jp = item
+                t_code_val = int(t["code"])
+                sc_norm = _normalize(se["subjectCode"])
+                rem_jp = target_jp - class_subject_assigned[class_name].get(sc_norm, 0)
+                cat = _normalize(se.get("category") or t.get("category"))
                 pref_slot = (1 if cat == "KEJURUAN" else 0) if is_afternoon else (1 if cat == "UMUM" else 0)
-                bal = (int(t.get("targetJp") or 24) - teacher_assigned_hours.get(t_code, 0)) if balance_distribution else 0
+                # Utamakan guru yang ditugaskan langsung ke kelas ini, lalu beban lebih ringan agar merata
+                load_balance = -teacher_assigned_hours.get(t_code_val, 0) if balance_distribution else 0
                 return (
-                    1 if is_requested(t) else 0,
-                    1 if is_chained(t) else 0,
+                    1 if is_requested(t_code_val) else 0,
+                    1 if is_chained(t_code_val, sc_norm) else 0,
+                    1 if is_direct else 0,
                     1 if rem_jp >= 2 else 0,
                     pref_slot,
-                    random_scores[t_code] if randomize_teachers else bal,
+                    load_balance if not randomize_teachers else 0,
+                    random_scores[(t_code_val, sc_norm)] if randomize_teachers else 0.0,
                 )
 
             eligible_candidates.sort(key=sort_key, reverse=True)
-            chosen = eligible_candidates[0]
-            subj_code = chosen.get("subjectCode") or f"SUBJ-{chosen['code']}"
-            assign_cell(row, row_key, class_name, chosen, subj_code)
+            chosen_t, chosen_se, _, _ = eligible_candidates[0]
+            assign_cell(
+                row,
+                row_key,
+                class_name,
+                chosen_t,
+                chosen_se["subjectCode"],
+                chosen_se["subjectName"],
+                chosen_se.get("category"),
+            )
+
+    # Step 3: Diagnostik Peringatan (Warnings) untuk mapel yang belum terisi / guru kurang
+    warnings: List[Dict[str, Any]] = []
+    if allocations_list:
+        # Kumpulkan mapel yang punya minimal 1 guru di daftar teachers
+        available_subject_codes: Set[str] = set()
+        available_subject_names: Set[str] = set()
+        for t in teachers:
+            for se in teacher_subject_map.get(int(t["code"]), []):
+                if se.get("subjectCode"):
+                    available_subject_codes.add(_normalize(se["subjectCode"]))
+                if se.get("subjectName"):
+                    available_subject_names.add(_normalize_lower(se["subjectName"]))
+
+        for cls in classes:
+            class_name = cls.get("name")
+            if not class_name:
+                continue
+
+            seen_alloc_subjects: Set[str] = set()
+            for alloc in allocations_list:
+                if not _alloc_matches_class(alloc, cls):
+                    continue
+
+                code = str(alloc.get("code_subject") or (alloc.get("subject") or {}).get("code_subject") or "").strip()
+                name = str(alloc.get("subject_name") or (alloc.get("subject") or {}).get("name") or "").strip()
+                if not code and not name:
+                    continue
+
+                dedup_key = _normalize(code or name)
+                if dedup_key in seen_alloc_subjects:
+                    continue
+                seen_alloc_subjects.add(dedup_key)
+
+                target_jp = _get_alloc_weekly_jp(alloc) or 4
+                assigned_jp = class_subject_assigned.get(class_name, {}).get(_normalize(code), 0)
+                if assigned_jp == 0 and name:
+                    # Fallback cek berdasarkan nama mapel di sel yang sudah terisi
+                    assigned_jp = sum(
+                        1
+                        for r in generated_rows
+                        if not r.get("specialActivity")
+                        and _normalize_lower((r.get("classCells") or {}).get(class_name, {}).get("subjectName"))
+                        == _normalize_lower(name)
+                    )
+
+                if assigned_jp >= target_jp:
+                    continue
+
+                has_any_teacher = (
+                    (code and _normalize(code) in available_subject_codes)
+                    or (name and _normalize_lower(name) in available_subject_names)
+                )
+
+                if not has_any_teacher:
+                    warnings.append(
+                        {
+                            "className": class_name,
+                            "subjectCode": code or "-",
+                            "subjectName": name or code,
+                            "assignedJp": assigned_jp,
+                            "targetJp": target_jp,
+                            "reason": "NO_TEACHER",
+                            "message": (
+                                f"Guru untuk mapel {name or code} di kelas {class_name} belum tersedia. "
+                                f"Silakan tambahkan guru pengampu di menu Pengajar."
+                            ),
+                        }
+                    )
+                elif assigned_jp == 0:
+                    warnings.append(
+                        {
+                            "className": class_name,
+                            "subjectCode": code or "-",
+                            "subjectName": name or code,
+                            "assignedJp": 0,
+                            "targetJp": target_jp,
+                            "reason": "INSUFFICIENT_TEACHER",
+                            "message": (
+                                f"Mapel {name or code} di kelas {class_name} belum terisi (0/{target_jp} JP) "
+                                f"karena jumlah guru kurang atau slot jam bentrok. Tambahkan guru di menu Pengajar."
+                            ),
+                        }
+                    )
+                else:
+                    warnings.append(
+                        {
+                            "className": class_name,
+                            "subjectCode": code or "-",
+                            "subjectName": name or code,
+                            "assignedJp": assigned_jp,
+                            "targetJp": target_jp,
+                            "reason": "PARTIAL_JP",
+                            "message": (
+                                f"Mapel {name or code} di kelas {class_name} baru terisi {assigned_jp}/{target_jp} JP "
+                                f"karena keterbatasan guru/slot bebas bentrok. Pertimbangkan menambah guru di menu Pengajar."
+                            ),
+                        }
+                    )
 
     total_filled = sum(
         1
@@ -523,4 +749,5 @@ def shuffle_kbm_matrix_schedule(
         "total_filled": total_filled,
         "requests_fulfilled": requests_fulfilled,
         "generated_rows": generated_rows,
+        "warnings": warnings,
     }

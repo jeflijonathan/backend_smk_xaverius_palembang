@@ -5,8 +5,15 @@ from config.env.env import env
 # 1. Susun URL Koneksi
 DATABASE_URL = f"{env.dbConnection}://{env.dbUser}:{env.dbPassword}@{env.dbHost}:{env.dbPort}/{env.dbName}"
 
-# 2. Buat Engine Database
-engine = create_engine(DATABASE_URL, echo=env.dbLogging)
+# 2. Buat Engine Database (pool_pre_ping & pool_recycle mencegah error "MySQL server has gone away")
+engine = create_engine(
+    DATABASE_URL,
+    echo=env.dbLogging,
+    pool_pre_ping=True,
+    pool_recycle=1800,
+    pool_size=10,
+    max_overflow=20,
+)
 
 # 3. Buat Session Factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

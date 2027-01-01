@@ -1,5 +1,6 @@
 import io
 import os
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
@@ -11,6 +12,15 @@ INDONESIAN_MONTHS = [
 ]
 
 DAY_ORDER = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"]
+
+
+def _clean_academic_year(periode: Optional[str], replace_slash: bool = False) -> str:
+    raw = (periode or "2026/2027").strip()
+    if replace_slash:
+        raw = raw.replace("/", " - ")
+    cleaned = re.sub(r"\b(ganjil|genap)\b", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
+    return cleaned or ("2026 - 2027" if replace_slash else "2026/2027")
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
@@ -192,7 +202,7 @@ def generate_schedule_pdf_bytes(
     else:
         sem_title = "JADWAL PELAJARAN SEMESTER GANJIL"
     school_upper = (school_name or "SMK XAVERIUS PALEMBANG").strip().upper()
-    periode_clean = (periode or "2026/2027").replace("/", " - ").strip()
+    periode_clean = _clean_academic_year(periode, replace_slash=True)
     periode_title = f"TAHUN PELAJARAN {periode_clean}"
 
     _draw_centered_text(draw, (margin_x, margin_top + 2, page_w - margin_x, margin_top + 44), sem_title, f_title_1, bold=True)
@@ -420,7 +430,7 @@ def generate_teacher_schedule_pdf_bytes(
 
     sem_upper = (semester_label or "1 (GANJIL)").strip().upper()
     school_upper = (school_name or "SMK XAVERIUS PALEMBANG").strip().upper()
-    periode_clean = (periode or "2026/2027").strip()
+    periode_clean = _clean_academic_year(periode, replace_slash=False)
     addr_clean = (school_address or "Jalan Betawi Raya No 1707 Sematang Borang Palembang").strip()
 
     tx_left = margin_x + 190
@@ -627,7 +637,7 @@ def generate_homeroom_schedule_pdf_bytes(
 
     sem_upper = (semester_label or "1 (GANJIL)").strip().upper()
     school_upper = (school_name or "SMK XAVERIUS PALEMBANG").strip().upper()
-    periode_clean = (periode or "2026/2027").strip()
+    periode_clean = _clean_academic_year(periode, replace_slash=False)
     addr_clean = (school_address or "Jalan Betawi Raya No 1707 Sematang Borang Palembang").strip()
 
     tx_left = margin_x + 190

@@ -1,5 +1,6 @@
 from typing import Optional
-from fastapi import Depends, status, Query
+from fastapi import Depends, File, Form, UploadFile, status, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from config.database.db import get_db
 from common.base.baseController import BaseController, PaginationParams
@@ -141,6 +142,67 @@ class LearningObjectiveController(
                 res = cls._service.save_batch_scores(db, payload=data, user_payload=payload)
                 return cls.handle_success(
                     data=res, message="Nilai akademik siswa berhasil disimpan."
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.get("/grades/template-exam", status_code=status.HTTP_200_OK)
+        def download_exam_template(
+            id_school_information: str = Query(...),
+            id_class: str = Query(...),
+            id_mapel: str = Query(...),
+            exam_type: str = Query(..., description="uts atau uas"),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                buf, filename = cls._service.export_exam_template_excel(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    id_mapel=id_mapel,
+                    exam_type=exam_type,
+                    user_payload=payload,
+                )
+                return StreamingResponse(
+                    buf,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except ValueError as ve:
+                cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)
+            except Exception as error:
+                cls.handle_error(detail=str(error))
+
+        @cls.router.post("/grades/import-exam", status_code=status.HTTP_200_OK)
+        async def import_exam_scores(
+            file: UploadFile = File(...),
+            id_school_information: str = Form(...),
+            id_class: str = Form(...),
+            id_mapel: str = Form(...),
+            exam_type: str = Form(...),
+            payload: dict = Depends(get_current_user_payload),
+            db: Session = Depends(get_db),
+        ):
+            try:
+                fname = (file.filename or "").lower()
+                if not fname.endswith(".xlsx"):
+                    raise ValueError("Format file harus Excel (.xlsx).")
+                file_bytes = await file.read()
+                res = cls._service.import_exam_scores_excel(
+                    db,
+                    id_school_information=id_school_information,
+                    id_class=id_class,
+                    id_mapel=id_mapel,
+                    exam_type=exam_type,
+                    file_bytes=file_bytes,
+                    user_payload=payload,
+                )
+                return cls.handle_success(
+                    data=res,
+                    message=f"Import Nilai {res['exam_type']} selesai: {res['updated_count']} siswa diperbarui.",
                 )
             except ValueError as ve:
                 cls.handle_error(detail=str(ve), status_code=status.HTTP_400_BAD_REQUEST)

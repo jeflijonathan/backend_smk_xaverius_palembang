@@ -869,3 +869,357 @@ class LearningObjectiveService:
 
         db.commit()
         return {"saved_count": saved_count}
+
+    @staticmethod
+    def _normalize_nis(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val)).strip()
+        s = str(val).strip()
+        if s.endswith(".0") and s[:-2].isdigit():
+            s = s[:-2]
+        return s
+
+    def export_exam_template_excel(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        id_mapel: str,
+        exam_type: str,
+        user_payload: Dict[str, Any],
+    ):
+        """Generate template Excel (.xlsx) terpisah untuk upload nilai UTS atau UAS dengan kolom (NIS, Nama, Nilai Siswa)."""
+        from io import BytesIO
+        import re as _re
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+        from domains.classes.class_model import ClassModel, class_student_association
+        from domains.student.student_model import StudentModel
+        from domains.subject.subject_model import SchoolSubjectModel
+        from domains.schoolInformation.school_information_model import SchoolInformationModel
+
+        etype = (exam_type or "").strip().lower()
+        if etype not in ("uts", "uas"):
+            raise ValueError("Jenis ujian harus 'uts' atau 'uas'.")
+
+        self._resolve_guru(db, user_payload)
+
+        cls_obj = db.query(ClassModel).filter(ClassModel.id_class == id_class).first()
+        if not cls_obj:
+            raise ValueError("Data kelas tidak ditemukan.")
+        mapel_obj = db.query(SchoolSubjectModel).filter(SchoolSubjectModel.id_subject == id_mapel).first()
+        if not mapel_obj:
+            raise ValueError("Data mata pelajaran tidak ditemukan.")
+        si_obj = (
+            db.query(SchoolInformationModel)
+            .filter(SchoolInformationModel.id_school_information == id_school_information)
+            .first()
+        )
+
+        class_name = cls_obj.name or f"Kelas {cls_obj.kelas or ''}".strip()
+        mapel_name = mapel_obj.name or "-"
+        periode_str = si_obj.periode if si_obj else "-"
+
+        students = (
+            db.query(StudentModel)
+            .join(
+                class_student_association,
+                class_student_association.c.id_student == StudentModel.id,
+            )
+            .filter(class_student_association.c.id_class == id_class)
+            .order_by(StudentModel.first_name.asc())
+            .all()
+        )
+
+        # Ambil nilai UTS/UAS yang sudah ada (jika ada) agar guru mudah melihat/melengkapi
+        existing_map: Dict[str, Optional[float]] = {}
+        stu_ids = [s.id for s in students]
+        if stu_ids:
+            rapor_rows = (
+                db.query(RaporSiswaModel.siswa_id, RaporDetailMapelModel.nilai_uts, RaporDetailMapelModel.nilai_uas)
+                .join(RaporDetailMapelModel, RaporDetailMapelModel.rapor_id == RaporSiswaModel.id)
+                .filter(
+                    RaporSiswaModel.siswa_id.in_(stu_ids),
+                    RaporSiswaModel.periode_id == id_school_information,
+                    RaporDetailMapelModel.mapel_id == id_mapel,
+                    RaporDetailMapelModel.deleted_at.is_(None),
+                )
+                .all()
+            )
+            for sid, n_uts, n_uas in rapor_rows:
+                val = n_uts if etype == "uts" else n_uas
+                existing_map[sid] = float(val) if val is not None else None
+
+        wb = Workbook()
+        ws = wb.active
+        etype_upper = etype.upper()
+        ws.title = f"Nilai {etype_upper}"
+
+        thin = Side(border_style="thin", color="000000")
+        border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+        header_fill = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
+        center = Alignment(horizontal="center", vertical="center")
+        left = Alignment(horizontal="left", vertical="center")
+
+        ws.merge_cells("A1:C1")
+        ws["A1"] = f"TEMPLATE UPLOAD NILAI {etype_upper}"
+        ws["A1"].font = Font(bold=True, size=13)
+        ws["A1"].alignment = center
+        ws.row_dimensions[1].height = 24
+
+        ws.merge_cells("A2:C2")
+        ws["A2"] = f"Kelas: {class_name}  |  Mata Pelajaran: {mapel_name}  |  Periode: {periode_str}"
+        ws["A2"].font = Font(bold=True, size=10)
+        ws["A2"].alignment = center
+
+        ws.merge_cells("A3:C3")
+        ws["A3"] = f"Petunjuk: Isi kolom Nilai Siswa ({etype_upper}) dengan angka 0 - 100. Jangan mengubah NIS agar cocok dengan kelas {class_name}."
+        ws["A3"].font = Font(italic=True, size=9)
+        ws["A3"].alignment = left
+
+        headers = ["NIS", "Nama", "Nilai Siswa"]
+        for ci, h_txt in enumerate(headers, start=1):
+            cell = ws.cell(row=5, column=ci, value=h_txt)
+            cell.font = Font(bold=True, size=10)
+            cell.fill = header_fill
+            cell.alignment = center
+            cell.border = border_all
+        ws.row_dimensions[5].height = 22
+
+        curr_row = 6
+        for st in students:
+            full_name = f"{st.first_name or ''} {st.last_name or ''}".strip() or "-"
+            c_nis = ws.cell(row=curr_row, column=1, value=str(st.nis or ""))
+            c_nis.number_format = "@"
+            c_nis.alignment = center
+            c_nis.border = border_all
+
+            c_nm = ws.cell(row=curr_row, column=2, value=full_name)
+            c_nm.alignment = left
+            c_nm.border = border_all
+
+            existing_val = existing_map.get(st.id)
+            c_val = ws.cell(row=curr_row, column=3, value=existing_val if existing_val is not None else "")
+            c_val.alignment = center
+            c_val.border = border_all
+            ws.row_dimensions[curr_row].height = 20
+            curr_row += 1
+
+        col_widths = [18, 36, 18]
+        for idx, w in enumerate(col_widths, start=1):
+            ws.column_dimensions[get_column_letter(idx)].width = w
+
+        buf = BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        safe_cls = _re.sub(r"[^A-Za-z0-9_-]+", "_", class_name).strip("_")
+        safe_mpl = _re.sub(r"[^A-Za-z0-9_-]+", "_", mapel_name).strip("_")
+        filename = f"Template_Nilai_{etype_upper}_{safe_cls}_{safe_mpl}.xlsx"
+        return buf, filename
+
+    def import_exam_scores_excel(
+        self,
+        db: Session,
+        id_school_information: str,
+        id_class: str,
+        id_mapel: str,
+        exam_type: str,
+        file_bytes: bytes,
+        user_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Import nilai UTS atau UAS dari file Excel (.xlsx) dengan pencocokan ketat NIS terhadap kelas terpilih."""
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from domains.classes.class_model import ClassModel, class_student_association
+        from domains.student.student_model import StudentModel
+        from domains.subject.subject_model import SchoolSubjectModel
+
+        etype = (exam_type or "").strip().lower()
+        if etype not in ("uts", "uas"):
+            raise ValueError("Jenis ujian harus 'uts' atau 'uas'.")
+
+        self._resolve_guru(db, user_payload)
+
+        cls_obj = db.query(ClassModel).filter(ClassModel.id_class == id_class).first()
+        if not cls_obj:
+            raise ValueError("Data kelas tidak ditemukan.")
+        mapel_obj = db.query(SchoolSubjectModel).filter(SchoolSubjectModel.id_subject == id_mapel).first()
+        if not mapel_obj:
+            raise ValueError("Data mata pelajaran tidak ditemukan.")
+
+        class_name = cls_obj.name or f"Kelas {cls_obj.kelas or ''}".strip()
+        mapel_name = mapel_obj.name or "-"
+
+        # Ambil seluruh siswa pada kelas target -> map NIS -> StudentModel
+        class_students = (
+            db.query(StudentModel)
+            .join(
+                class_student_association,
+                class_student_association.c.id_student == StudentModel.id,
+            )
+            .filter(class_student_association.c.id_class == id_class)
+            .all()
+        )
+        nis_map: Dict[str, StudentModel] = {}
+        for st in class_students:
+            norm = self._normalize_nis(st.nis)
+            if norm:
+                nis_map[norm] = st
+
+        try:
+            wb = load_workbook(BytesIO(file_bytes), data_only=True)
+        except Exception:
+            raise ValueError("File Excel tidak valid atau rusak. Pastikan menggunakan format .xlsx.")
+
+        ws = wb.active
+
+        # Deteksi otomatis baris header yang memiliki kolom NIS dan Nilai
+        header_row_idx = None
+        nis_col = None
+        nama_col = None
+        nilai_col = None
+
+        for r_idx in range(1, min(20, ws.max_row + 1)):
+            row_texts = [
+                str(ws.cell(row=r_idx, column=c_idx).value or "").strip().lower()
+                for c_idx in range(1, min(15, ws.max_column + 1))
+            ]
+            found_nis = None
+            found_nilai = None
+            found_nama = None
+            for c_idx, txt in enumerate(row_texts, start=1):
+                if txt == "nis" or txt.startswith("nis "):
+                    found_nis = c_idx
+                elif "nilai" in txt or txt in ("uts", "uas", "skor", "score"):
+                    found_nilai = c_idx
+                elif "nama" in txt:
+                    found_nama = c_idx
+            if found_nis is not None and found_nilai is not None:
+                header_row_idx = r_idx
+                nis_col = found_nis
+                nama_col = found_nama
+                nilai_col = found_nilai
+                break
+
+        if header_row_idx is None or nis_col is None or nilai_col is None:
+            raise ValueError(
+                "Header kolom tidak ditemukan. Pastikan file Excel memiliki kolom 'NIS', 'Nama', dan 'Nilai Siswa'."
+            )
+
+        updated_count = 0
+        skipped_details: List[Dict[str, Any]] = []
+
+        for r_idx in range(header_row_idx + 1, ws.max_row + 1):
+            raw_nis = ws.cell(row=r_idx, column=nis_col).value
+            raw_nama = ws.cell(row=r_idx, column=nama_col).value if nama_col else ""
+            raw_nilai = ws.cell(row=r_idx, column=nilai_col).value
+
+            nis_str = self._normalize_nis(raw_nis)
+            nama_str = str(raw_nama or "").strip()
+
+            # Lewati baris kosong sepenuhnya
+            if not nis_str and not nama_str and (raw_nilai is None or str(raw_nilai).strip() == ""):
+                continue
+
+            if not nis_str:
+                skipped_details.append(
+                    {"row": r_idx, "nis": "-", "nama": nama_str or "-", "reason": "NIS kosong"}
+                )
+                continue
+
+            student = nis_map.get(nis_str)
+            if not student:
+                skipped_details.append(
+                    {
+                        "row": r_idx,
+                        "nis": nis_str,
+                        "nama": nama_str or "-",
+                        "reason": f"NIS {nis_str} tidak terdaftar di kelas {class_name}",
+                    }
+                )
+                continue
+
+            # Jika kolom nilai kosong, lewati tanpa menimpa nilai lama
+            if raw_nilai is None or str(raw_nilai).strip() == "":
+                continue
+
+            try:
+                score_val = float(str(raw_nilai).strip().replace(",", "."))
+            except ValueError:
+                skipped_details.append(
+                    {
+                        "row": r_idx,
+                        "nis": nis_str,
+                        "nama": f"{student.first_name} {student.last_name or ''}".strip(),
+                        "reason": f"Nilai '{raw_nilai}' bukan angka valid",
+                    }
+                )
+                continue
+
+            if score_val < 0 or score_val > 100:
+                skipped_details.append(
+                    {
+                        "row": r_idx,
+                        "nis": nis_str,
+                        "nama": f"{student.first_name} {student.last_name or ''}".strip(),
+                        "reason": f"Nilai {score_val} di luar rentang 0–100",
+                    }
+                )
+                continue
+
+            score_val = round(score_val, 2)
+
+            rapor = (
+                db.query(RaporSiswaModel)
+                .filter(
+                    RaporSiswaModel.siswa_id == student.id,
+                    RaporSiswaModel.periode_id == id_school_information,
+                    RaporSiswaModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if not rapor:
+                rapor = RaporSiswaModel(
+                    siswa_id=student.id,
+                    periode_id=id_school_information,
+                )
+                db.add(rapor)
+                db.flush()
+
+            detail = (
+                db.query(RaporDetailMapelModel)
+                .filter(
+                    RaporDetailMapelModel.rapor_id == rapor.id,
+                    RaporDetailMapelModel.mapel_id == id_mapel,
+                    RaporDetailMapelModel.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if detail:
+                if etype == "uts":
+                    detail.nilai_uts = score_val
+                else:
+                    detail.nilai_uas = score_val
+            else:
+                db.add(
+                    RaporDetailMapelModel(
+                        rapor_id=rapor.id,
+                        mapel_id=id_mapel,
+                        nilai_uts=score_val if etype == "uts" else None,
+                        nilai_uas=score_val if etype == "uas" else None,
+                    )
+                )
+            updated_count += 1
+
+        db.commit()
+        return {
+            "exam_type": etype.upper(),
+            "class_name": class_name,
+            "mapel_name": mapel_name,
+            "updated_count": updated_count,
+            "skipped_count": len(skipped_details),
+            "skipped_details": skipped_details,
+        }
